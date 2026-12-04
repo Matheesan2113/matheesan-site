@@ -41,7 +41,10 @@ import Constellation from './Constellation.astro';
 
       <p class="hero-status"><span class="status-dot" aria-hidden="true"></span>{site.personalStatus}</p>
 
-      <h1 class="hero-name">Mathe<em>esan</em><span class="sr-only"> Manokaran</span><span class="hero-dot">.</span></h1>
+      <h1 class="hero-name">
+        <span class="hero-given">Mathe<em>esan</em></span>
+        <span class="hero-family">Manokaran<span class="hero-dot">.</span></span>
+      </h1>
 
       <p class="hero-headline">{intro.positioning}</p>
       <p class="hero-sub">{intro.lead}</p>
@@ -306,6 +309,9 @@ import Constellation from './Constellation.astro';
   }
 
   .hero-name {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
     text-shadow:
       1px 0 rgba(255, 79, 216, 0.16),
       -1px 0 rgba(79, 255, 208, 0.12);
@@ -316,6 +322,19 @@ import Constellation from './Constellation.astro';
     letter-spacing: -0.025em;
     color: var(--text1);
     margin-bottom: 1.4rem;
+  }
+
+  .hero-given { display: block; }
+
+  .hero-family {
+    display: block;
+    margin-top: 0.16em;
+    font-size: 0.46em;
+    font-style: italic;
+    font-weight: 300;
+    line-height: 1;
+    letter-spacing: 0.012em;
+    color: var(--text2);
   }
 
   .hero-name em {

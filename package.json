@@ -9,6 +9,7 @@
     "dev": "astro dev",
     "build": "astro build",
     "preview": "astro preview",
+    "indexnow": "node scripts/indexnow.mjs",
     "deploy": "astro build && gh-pages -d dist -b gh-pages"
   },
   "dependencies": {

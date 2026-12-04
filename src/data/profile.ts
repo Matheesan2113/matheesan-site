@@ -2,7 +2,9 @@
 // are deliberately left out; numbers trace back to the private career pack.
 
 export const site = {
-  name: 'Matheesan',
+  name: 'Matheesan Manokaran',
+  givenName: 'Matheesan',
+  familyName: 'Manokaran',
   domain: 'https://matheesan.ca',
   role: 'Senior Software Engineer',
   personalRole: 'Engineer · DJ · Gamer',

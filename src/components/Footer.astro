@@ -17,7 +17,8 @@ const built = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Toront
     <div class="footer-main">
       <div class="footer-brand">
         <a href="/" class="footer-logo mono">M.</a>
-        <p>© 2026 Matheesan. Built with intention.</p>
+        <p>© 2026 Matheesan Manokaran. Built with intention.</p>
+        <p class="footer-loc mono">Pickering, Ontario · Canada</p>
         <p class="footer-status mono"><i aria-hidden="true"></i>{site.personalStatus}</p>
       </div>
 
@@ -41,11 +42,11 @@ const built = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Toront
         </div>
         <div>
           <p class="footer-label mono">elsewhere</p>
-          <a href={site.socials.github} target="_blank" rel="noopener noreferrer">github ↗</a>
-          <a href={site.socials.linkedin} target="_blank" rel="noopener noreferrer">linkedin ↗</a>
-          <a href={site.socials.instagram} target="_blank" rel="noopener noreferrer">instagram ↗</a>
-          <a href={site.socials.spotify} target="_blank" rel="noopener noreferrer">spotify ↗</a>
-          <a href={site.socials.steam} target="_blank" rel="noopener noreferrer">steam ↗</a>
+          <a href={site.socials.github} target="_blank" rel="me noopener noreferrer">github ↗</a>
+          <a href={site.socials.linkedin} target="_blank" rel="me noopener noreferrer">linkedin ↗</a>
+          <a href={site.socials.instagram} target="_blank" rel="me noopener noreferrer">instagram ↗</a>
+          <a href={site.socials.spotify} target="_blank" rel="me noopener noreferrer">spotify ↗</a>
+          <a href={site.socials.steam} target="_blank" rel="me noopener noreferrer">steam ↗</a>
           <a href="/games/#gaming-network">psn</a>
         </div>
       </nav>
@@ -109,6 +110,12 @@ const built = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Toront
     font-size: 0.78rem;
     color: var(--text3);
     margin-bottom: 0.4rem;
+  }
+
+  .footer-brand .footer-loc {
+    font-size: 0.55rem;
+    letter-spacing: 0.08em;
+    margin-bottom: 0;
   }
 
   .footer-status {

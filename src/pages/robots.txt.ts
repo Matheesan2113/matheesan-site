@@ -3,7 +3,9 @@ import type { APIRoute } from 'astro';
 export const GET: APIRoute = ({ site }) => {
   const base = site ?? new URL('https://matheesan.ca');
 
-  const body = `User-agent: *
+  const body = `# matheesan.ca — Matheesan Manokaran
+# Machine-readable summary: ${new URL('/llms.txt', base).href}
+User-agent: *
 Allow: /
 Disallow: /drop/
 Disallow: /drop/send/

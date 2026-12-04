@@ -253,7 +253,8 @@ hard part. Never write "passionate" or "leveraged" unless it is a joke.
 | `/contact/` | Turnstile-protected form | Keep |
 
 **SEO defaults:** title `Matheesan Manokaran — engineer, DJ, gamer`; description built from the
-100-word bio; canonical host `https://matheesan.ca`; no analytics.
+100-word bio; canonical host `https://matheesan.ca`; `Person` / `ProfilePage` JSON-LD; `llms.txt`
+for answer engines; no analytics. See [`docs/SEO.md`](../docs/SEO.md) for the name-search playbook.
 
 **Fill in:**
 

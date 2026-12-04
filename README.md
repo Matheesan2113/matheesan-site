@@ -25,10 +25,12 @@ wave theme, with optional depth behind each chapter; six separately themed chann
 | `/drop/` | Private OIDC-authenticated drop box with presigned uploads |
 | `/rss.xml` | Notes feed |
 | `/sitemap.xml`, `/robots.txt` | Crawler basics |
+| `/llms.txt` | Machine-readable identity, work and link summary for answer engines |
 
 Operator and content docs: [`docs/PAGE-FACTORY.md`](docs/PAGE-FACTORY.md) (the generated-subdomain
-contract), [`docs/CONTENT-MODEL.md`](docs/CONTENT-MODEL.md) (how content is separated from the theme)
-and [`content/SITE-CONTENT.md`](content/SITE-CONTENT.md) (the theme-independent content brief).
+contract), [`docs/CONTENT-MODEL.md`](docs/CONTENT-MODEL.md) (how content is separated from the theme),
+[`docs/SEO.md`](docs/SEO.md) (name-search playbook and Search Console steps) and
+[`content/SITE-CONTENT.md`](content/SITE-CONTENT.md) (the theme-independent content brief).
 
 ## Stack
 
@@ -48,6 +50,7 @@ npm ci
 npm run dev       # http://localhost:4321
 npm run build     # static build to dist/
 npm run preview   # preview the build
+npm run indexnow  # submit the live sitemap to Bing/Yandex (add --dry-run to inspect)
 ```
 
 ## Editing content

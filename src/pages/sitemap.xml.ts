@@ -7,6 +7,7 @@ const escape = (value: string) =>
 
 export const GET: APIRoute = async ({ site }) => {
   const base = site ?? new URL('https://matheesan.ca');
+  const buildDate = new Date().toISOString().slice(0, 10);
   const notes = (await getCollection('notes')).sort(
     (a, b) => b.data.date.valueOf() - a.data.date.valueOf(),
   );
@@ -28,6 +29,7 @@ export const GET: APIRoute = async ({ site }) => {
     ...staticPages.map(
       (page) => `  <url>
     <loc>${escape(new URL(page.path, base).href)}</loc>
+    <lastmod>${buildDate}</lastmod>
     <changefreq>${page.changefreq}</changefreq>
     <priority>${page.priority}</priority>
   </url>`,
@@ -36,6 +38,7 @@ export const GET: APIRoute = async ({ site }) => {
       const loc = escape(new URL(`/career/${file.id}/`, base).href);
       return `  <url>
     <loc>${loc}</loc>
+    <lastmod>${buildDate}</lastmod>
     <changefreq>yearly</changefreq>
     <priority>0.7</priority>
   </url>`;

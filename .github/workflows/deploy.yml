@@ -43,3 +43,19 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+
+  # Bing, Yandex, Seznam and Naver share this endpoint. Google discovers the site through the
+  # sitemap instead; Search Console is the manual step in docs/SEO.md.
+  indexnow:
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Wait for Pages propagation
+        run: sleep 20
+      - name: Submit sitemap to IndexNow
+        run: node scripts/indexnow.mjs
+        continue-on-error: true

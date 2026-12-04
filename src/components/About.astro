@@ -51,7 +51,7 @@ import { site } from '../data/profile';
             anime, Chinese New Year, and every cuisine you can imagine. That breadth shaped how I think.
           </p>
           <p>
-            My name, <em>Matheesan</em>, means moon in Tamil — <em>mathee</em> (<span class="tamil" lang="ta">மதி</span>). I’ve always felt a pull
+            My name, <strong>Matheesan Manokaran</strong>, means moon in Tamil — <em>mathee</em> (<span class="tamil" lang="ta">மதி</span>). I’ve always felt a pull
             toward water: lifeguard at 16, aquatics programs, awards through the Life Saving Society. My son
             was born in the year of the dragon and named after Varuna — the Hindu lord of storms and waves.
             The symbols chose us as much as we chose them.
@@ -79,6 +79,14 @@ import { site } from '../data/profile';
             I’m genuinely optimistic about AI, and specific about it. I’m a software engineer first — the
             tooling is a multiplier, not a substitute for the craft. The work I care about is not replacing
             judgment; it’s making judgment legible, testable, and safe enough to automate.
+          </p>
+          <p class="roots-elsewhere">
+            Elsewhere, under the same name:
+            <a href={site.socials.github} target="_blank" rel="me noopener noreferrer">GitHub — Matheesan2113</a>,
+            <a href={site.socials.linkedin} target="_blank" rel="me noopener noreferrer">LinkedIn — Matheesan Manokaran</a>,
+            <a href={site.socials.instagram} target="_blank" rel="me noopener noreferrer">Instagram — @matheesan_m</a>,
+            <a href={site.socials.spotify} target="_blank" rel="me noopener noreferrer">Spotify — Matheesan Manokaran</a>,
+            <a href={site.socials.steam} target="_blank" rel="me noopener noreferrer">Steam — Moongod</a>.
           </p>
         </div>
       </div>
@@ -189,6 +197,25 @@ import { site } from '../data/profile';
   .roots-bio strong { font-weight: 500; color: var(--moon); }
   .roots-bio em { font-style: italic; color: var(--moon2); }
   .roots-bio .tamil { font-family: var(--tamil); font-style: normal; font-size: 0.92em; color: var(--moon2); }
+
+  .roots-bio .roots-elsewhere {
+    font-family: var(--mono);
+    font-size: 0.62rem;
+    line-height: 2.1;
+    letter-spacing: 0.04em;
+    color: var(--text3);
+    padding-top: 1.2rem;
+    border-top: 1px solid var(--line);
+  }
+
+  .roots-elsewhere a {
+    color: var(--accent2);
+    text-decoration: none;
+    border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+
+  .roots-elsewhere a:hover { color: var(--accent); border-bottom-color: var(--wave2); }
 
   @media (max-width: 960px) {
     .roots { padding: 3.4rem 0 4rem; }

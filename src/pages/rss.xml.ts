@@ -32,9 +32,9 @@ ${note.data.tags.map((tag) => `      <category>${escape(tag)}</category>`).join(
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
   <channel>
-    <title>Matheesan — field notes</title>
+    <title>Matheesan Manokaran — field notes</title>
     <link>${escape(base.href)}</link>
-    <description>Notes on production AI, evals, testing and systems.</description>
+    <description>Field notes by Matheesan Manokaran on production AI, evals, testing and systems.</description>
     <language>en-ca</language>
     <lastBuildDate>${new Date().toUTCString()}</lastBuildDate>
     <atom:link href="${escape(new URL('/rss.xml', base).href)}" rel="self" type="application/rss+xml" />

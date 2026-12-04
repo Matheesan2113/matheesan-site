@@ -27,7 +27,7 @@ export const chapters: StoryChapter[] = [
     label: 'the name',
     title: 'Moon, dragon, wave.',
     lead: [
-      'My name means moon in Tamil — mathee, மதி. I was born in Toronto, grew up in Scarborough, was raised in Markham, and live in Pickering now. My parents came from Sri Lanka; Tamil was my first language, English and French came after.',
+      'My name, Matheesan Manokaran, means moon in Tamil — mathee, மதி. I was born in Toronto, grew up in Scarborough, was raised in Markham, and live in Pickering now. My parents came from Sri Lanka; Tamil was my first language, English and French came after.',
     ],
     deeper: {
       label: 'the symbols',

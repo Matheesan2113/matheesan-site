@@ -56,14 +56,15 @@ const svg = `<svg width="1200" height="630" viewBox="0 0 1200 630" xmlns="http:/
 
   <text x="72" y="92" font-family="Space Mono" font-size="12" letter-spacing="2.6" fill="#5d7395"><tspan fill="#58aec9">~</tspan> / matheesan.ca</text>
 
-  <text x="70" y="218" font-family="Cormorant Garamond" font-size="118" fill="#dce6f5" letter-spacing="-2">Mathe<tspan fill="#82a9d6">esan</tspan><tspan fill="#c9a96e">.</tspan></text>
+  <text x="70" y="218" font-family="Cormorant Garamond" font-size="118" fill="#dce6f5" letter-spacing="-2">Mathe<tspan fill="#82a9d6">esan</tspan></text>
+  <text x="72" y="272" font-family="Cormorant Garamond" font-size="54" font-style="italic" letter-spacing="0" fill="#a9bdd8">Manokaran<tspan fill="#c9a96e">.</tspan></text>
 
-  <text x="72" y="290" font-family="Cormorant Garamond" font-size="35" fill="#d3e0f4">Engineer by day.</text>
-  <text x="72" y="334" font-family="Cormorant Garamond" font-size="35" fill="#d3e0f4">DJ by night. Gamer in between.</text>
+  <text x="72" y="330" font-family="Cormorant Garamond" font-size="35" fill="#d3e0f4">Engineer by day.</text>
+  <text x="72" y="374" font-family="Cormorant Garamond" font-size="35" fill="#d3e0f4">DJ by night. Gamer in between.</text>
 
-  <text x="72" y="412" font-family="Space Mono" font-size="11" letter-spacing="2" fill="#8ba0bf">MUSIC · <tspan fill="#c9a96e">GAMES</tspan> · AI SYSTEMS</text>
+  <text x="72" y="434" font-family="Space Mono" font-size="11" letter-spacing="2" fill="#8ba0bf">MUSIC · <tspan fill="#c9a96e">GAMES</tspan> · AI SYSTEMS</text>
 
-  <line x1="72" y1="454" x2="400" y2="454" stroke="#1c2f49"/>
+  <line x1="72" y1="474" x2="400" y2="474" stroke="#1c2f49"/>
 
   <g fill="none" stroke-linecap="round">
     <path d="M0,548 C180,514 280,578 430,556 C580,534 650,486 800,510 C950,534 1030,578 1200,540" stroke="#1b3a5c" stroke-width="1.5"/>
