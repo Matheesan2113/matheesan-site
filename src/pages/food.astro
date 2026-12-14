@@ -1,0 +1,546 @@
+---
+import SiteLayout from '../layouts/site.astro';
+import PageHeader from '../components/PageHeader.astro';
+import foodData from '../data/food.json';
+
+type Place = {
+  id: string;
+  name: string;
+  city: string;
+  area?: string | null;
+  cuisine?: string | null;
+  status: 'been' | 'want';
+  firstVisit?: string | null;
+  lastVisit?: string | null;
+  note?: string | null;
+  link?: string | null;
+  source?: string;
+  sample?: boolean;
+};
+
+type FoodData = {
+  updated?: string;
+  generatedFrom?: string;
+  places: Place[];
+  review?: {
+    photosWithoutGps?: number;
+    photosWithoutVenue?: number;
+  };
+};
+
+const data = foodData as FoodData;
+const places = data.places ?? [];
+const been = places.filter((place) => place.status === 'been');
+const want = places.filter((place) => place.status === 'want');
+const hasSample = places.some((place) => place.sample);
+const reviewPhotos = (data.review?.photosWithoutGps ?? 0) + (data.review?.photosWithoutVenue ?? 0);
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+const monthLabel = (value?: string | null) => {
+  if (!value || !/^\d{4}-\d{2}$/.test(value)) return '';
+  const [year, month] = value.split('-').map(Number);
+  return `${MONTHS[month - 1]} ${year}`;
+};
+
+const visitLabel = (place: Place) => {
+  const first = monthLabel(place.firstVisit);
+  const last = monthLabel(place.lastVisit);
+  if (!first && !last) return '';
+  if (!first) return `last ${last}`;
+  if (!last || first === last) return first;
+  return `${first} – ${last}`;
+};
+
+const groupByCity = (list: Place[], sortByRecent = false) => {
+  const groups = new Map<string, Place[]>();
+  for (const place of list) {
+    const city = place.city?.trim() || 'Elsewhere';
+    groups.set(city, [...(groups.get(city) ?? []), place]);
+  }
+
+  const entries = [...groups.entries()].map(([city, items]) => ({
+    city,
+    items: [...items].sort((a, b) => a.name.localeCompare(b.name)),
+    latest: items.reduce((max, place) => (place.lastVisit && place.lastVisit > max ? place.lastVisit : max), ''),
+  }));
+
+  return sortByRecent
+    ? entries.sort((a, b) => b.latest.localeCompare(a.latest) || a.city.localeCompare(b.city))
+    : entries.sort((a, b) => a.city.localeCompare(b.city));
+};
+
+const beenGroups = groupByCity(been, true);
+const wantGroups = groupByCity(want);
+const cityCount = new Set(places.map((place) => place.city?.trim()).filter(Boolean)).size;
+const updatedLabel = data.updated ? monthLabel(data.updated.slice(0, 7)) : '';
+
+const describe = 'Restaurants and food spots Matheesan Manokaran has actually eaten at, plus the want-to-visit list — grouped by city, no ratings, no invented visits.';
+---
+
+<SiteLayout
+  title="Food — Matheesan Manokaran | Been & Want-to-Visit"
+  description={describe}
+  theme="neutral"
+>
+  <PageHeader
+    crumb="food"
+    title="The list, not the feed."
+    channel="ch.03 / taste"
+    glyph="食"
+    deck="Tamil home cooking, Scarborough and Markham, ramen, dim sum, Korean BBQ and the occasional splurge. This is the honest version: places I have eaten at, and places I still want to."
+  />
+
+  <div class="food-hud mono" aria-label="Food list status">
+    <span><i aria-hidden="true"></i>ch.03 / taste</span>
+    <span>{been.length} been</span>
+    <span>{want.length} want</span>
+    <span>{cityCount} {cityCount === 1 ? 'city' : 'cities'}</span>
+    {updatedLabel && <span>updated {updatedLabel}</span>}
+    <span>no ratings</span>
+  </div>
+
+  <section id="food">
+    <div class="container">
+      <div class="food-intro fade-up">
+        <div>
+          <p class="section-label">the rules</p>
+          <h2 class="section-title">Been, or <em>want to be</em>.</h2>
+          <p class="section-deck food-deck">
+            Food is how I understand a place. This page is not a ranking and not a review score —
+            it is a list with two states. <strong>Been</strong> means there are photos from the
+            place. <strong>Want</strong> is a note I left myself.
+          </p>
+        </div>
+        <div class="food-rules">
+          <div>
+            <span class="mono">01 / been</span>
+            <p>Pulled from food photos in Immich, clustered by GPS and deduped to one row per place. Dates stop at the month.</p>
+          </div>
+          <div>
+            <span class="mono">02 / want</span>
+            <p>Hand-written, not inferred. If a place is here, I put it here.</p>
+          </div>
+          <div>
+            <span class="mono">03 / no stars</span>
+            <p>No ratings and no invented visits. A good meal is a memory, not a five-point scale.</p>
+          </div>
+        </div>
+      </div>
+
+      {hasSample && (
+        <p class="food-flag mono">
+          preview data — the rows marked <strong>sample</strong> are placeholders until the Immich import runs.
+        </p>
+      )}
+
+      {reviewPhotos > 0 && (
+        <p class="food-flag mono">
+          {reviewPhotos} food photos are waiting for review (no GPS or no confirmed venue) — they are not guessed onto the list.
+        </p>
+      )}
+    </div>
+  </section>
+
+  <section id="been">
+    <div class="container">
+      <div class="food-section-head">
+        <div>
+          <p class="section-label">been</p>
+          <h2 class="section-title">Already <em>eaten</em>.</h2>
+        </div>
+        <p class="food-section-note mono">{been.length} places · newest first by city</p>
+      </div>
+
+      {beenGroups.length > 0 ? (
+        <div class="food-groups">
+          {beenGroups.map((group) => (
+            <div class="food-group">
+              <div class="food-group-head">
+                <h3>{group.city}</h3>
+                <span class="mono">{group.items.length} {group.items.length === 1 ? 'place' : 'places'}</span>
+              </div>
+              <div class="food-grid">
+                {group.items.map((place) => {
+                  const visited = visitLabel(place);
+                  return (
+                    <article class="food-card food-card-been">
+                      <div class="food-card-top">
+                        <span class="mono food-status">been</span>
+                        {place.cuisine && <span class="mono food-cuisine">{place.cuisine}</span>}
+                      </div>
+                      <h4>
+                        {place.link ? (
+                          <a href={place.link} target="_blank" rel="noopener noreferrer">
+                            {place.name} <span aria-hidden="true">↗</span>
+                          </a>
+                        ) : (
+                          place.name
+                        )}
+                      </h4>
+                      <p class="food-where mono">
+                        {place.area ? `${place.area} · ` : ''}{place.city}
+                      </p>
+                      {visited && <p class="food-when mono">{visited}</p>}
+                      {place.note && <p class="food-note">{place.note}</p>}
+                      {place.sample && <span class="food-sample mono">sample</span>}
+                    </article>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div class="food-empty">
+          <p class="mono">nothing imported yet</p>
+          <p>
+            The <code>been</code> side is filled by <code>scripts/food-import.mjs</code> from geotagged
+            food photos in Immich. Once the Immich API key is set and the import runs, this section
+            fills itself.
+          </p>
+        </div>
+      )}
+    </div>
+  </section>
+
+  <section id="want">
+    <div class="container">
+      <div class="food-section-head">
+        <div>
+          <p class="section-label">want to visit</p>
+          <h2 class="section-title">The <em>next</em> table.</h2>
+        </div>
+        <p class="food-section-note mono">{want.length} places · alphabetical by city</p>
+      </div>
+
+      {wantGroups.length > 0 ? (
+        <div class="food-groups">
+          {wantGroups.map((group) => (
+            <div class="food-group">
+              <div class="food-group-head">
+                <h3>{group.city}</h3>
+                <span class="mono">{group.items.length} {group.items.length === 1 ? 'place' : 'places'}</span>
+              </div>
+              <div class="food-grid">
+                {group.items.map((place) => (
+                  <article class="food-card food-card-want">
+                    <div class="food-card-top">
+                      <span class="mono food-status">want</span>
+                      {place.cuisine && <span class="mono food-cuisine">{place.cuisine}</span>}
+                    </div>
+                    <h4>
+                      {place.link ? (
+                        <a href={place.link} target="_blank" rel="noopener noreferrer">
+                          {place.name} <span aria-hidden="true">↗</span>
+                        </a>
+                      ) : (
+                        place.name
+                      )}
+                    </h4>
+                    <p class="food-where mono">
+                      {place.area ? `${place.area} · ` : ''}{place.city}
+                    </p>
+                    {place.note && <p class="food-note">{place.note}</p>}
+                    {place.sample && <span class="food-sample mono">sample</span>}
+                  </article>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div class="food-empty">
+          <p class="mono">nothing on the list yet</p>
+          <p>Add a place to <code>src/data/food.json</code> with <code>"status": "want"</code> and it shows up here.</p>
+        </div>
+      )}
+    </div>
+  </section>
+
+  <section id="food-next">
+    <div class="container">
+      <div class="food-next-row">
+        <p class="mono">next on the map</p>
+        <div>
+          <a href="/music/" class="section-link mono">the booth <span aria-hidden="true">→</span></a>
+          <a href="/games/" class="section-link mono">the rotation <span aria-hidden="true">→</span></a>
+          <a href="/about/" class="section-link mono">the longer version <span aria-hidden="true">→</span></a>
+        </div>
+      </div>
+    </div>
+  </section>
+</SiteLayout>
+
+<style>
+  .food-hud {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem 1.4rem;
+    align-items: center;
+    padding: 0.7rem 2rem;
+    background: var(--bg2);
+    border-bottom: 1px solid var(--line);
+    font-size: 0.5rem;
+    letter-spacing: 0.08em;
+    color: var(--text3);
+    text-transform: uppercase;
+  }
+
+  .food-hud span { display: inline-flex; align-items: center; gap: 0.4rem; }
+  .food-hud i {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--gold);
+    box-shadow: 0 0 8px var(--gold);
+  }
+
+  #food { background: var(--bg); padding-top: 3rem; padding-bottom: 4rem; }
+  #been { background: var(--bg2); padding: 5.5rem 0; }
+  #want { background: var(--bg); padding: 5.5rem 0; }
+  #food-next { background: var(--bg2); padding: 2.5rem 0; border-top: 1px solid var(--line); }
+
+  .food-intro {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4rem;
+    align-items: start;
+  }
+
+  .food-deck { max-width: 55ch; margin-bottom: 0; }
+  .food-deck strong { color: var(--moon); font-weight: 500; }
+
+  .food-rules {
+    display: grid;
+    gap: 1px;
+    background: var(--line);
+    border: 1px solid var(--line);
+  }
+
+  .food-rules > div { background: var(--bg2); padding: 1.2rem 1.3rem; }
+  .food-rules .mono {
+    display: block;
+    margin-bottom: 0.55rem;
+    font-size: 0.52rem;
+    letter-spacing: 0.1em;
+    color: var(--gold);
+    text-transform: uppercase;
+  }
+  .food-rules p { font-size: 0.82rem; line-height: 1.7; color: var(--text2); }
+
+  .food-flag {
+    margin-top: 1.5rem;
+    padding: 0.6rem 0.8rem;
+    border: 1px solid rgba(201, 169, 110, 0.28);
+    background: rgba(201, 169, 110, 0.05);
+    color: var(--gold);
+    font-size: 0.52rem;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+  }
+
+  .food-flag strong { color: var(--warn); font-weight: 500; }
+
+  .food-section-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 2rem;
+    margin-bottom: 2rem;
+  }
+
+  .food-section-head .section-title { margin-bottom: 0; }
+  .food-section-note {
+    font-size: 0.5rem;
+    letter-spacing: 0.08em;
+    color: var(--text3);
+    text-transform: uppercase;
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  .food-groups { display: grid; gap: 3rem; }
+
+  .food-group-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 1rem;
+    padding-bottom: 0.7rem;
+    margin-bottom: 1px;
+    border-bottom: 1px solid var(--wave1);
+  }
+
+  .food-group-head h3 {
+    font-family: var(--serif);
+    font-size: clamp(1.5rem, 3vw, 2.1rem);
+    font-weight: 300;
+    line-height: 1.1;
+    color: var(--moon);
+  }
+
+  .food-group-head span {
+    font-size: 0.5rem;
+    letter-spacing: 0.08em;
+    color: var(--text3);
+    text-transform: uppercase;
+  }
+
+  .food-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1px;
+    background: var(--line);
+    border: 1px solid var(--line);
+    border-top: 0;
+  }
+
+  .food-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    min-height: 170px;
+    padding: 1.2rem 1.3rem 1.15rem;
+    background: var(--bg2);
+    transition: background 0.25s;
+  }
+
+  #want .food-card { background: var(--bg); }
+  #want .food-card:hover { background: var(--bg3); }
+  #want .food-grid { background: var(--line); }
+
+  .food-card:hover { background: var(--bg3); }
+
+  .food-card-been { border-left: 2px solid var(--accent); }
+  .food-card-want { border-left: 2px solid var(--gold); }
+
+  .food-card-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    margin-bottom: 0.9rem;
+  }
+
+  .food-status {
+    font-size: 0.48rem;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+  }
+
+  .food-card-been .food-status { color: var(--accent); }
+  .food-card-want .food-status { color: var(--gold); }
+
+  .food-cuisine {
+    font-size: 0.48rem;
+    letter-spacing: 0.06em;
+    color: var(--text3);
+    text-transform: uppercase;
+  }
+
+  .food-card h4 {
+    font-family: var(--serif);
+    font-size: clamp(1.3rem, 2.4vw, 1.7rem);
+    font-weight: 400;
+    line-height: 1.15;
+    color: var(--text1);
+    margin-bottom: 0.4rem;
+  }
+
+  .food-card h4 a { color: inherit; text-decoration: none; border-bottom: 1px solid transparent; }
+  .food-card h4 a:hover { color: var(--accent2); border-bottom-color: var(--wave2); }
+  .food-card h4 a span { font-family: var(--mono); font-size: 0.62rem; color: var(--accent); }
+
+  .food-where {
+    font-size: 0.5rem;
+    letter-spacing: 0.06em;
+    color: var(--text3);
+    text-transform: uppercase;
+  }
+
+  .food-when {
+    margin-top: 0.55rem;
+    font-size: 0.5rem;
+    letter-spacing: 0.06em;
+    color: var(--text2);
+  }
+
+  .food-note {
+    margin-top: 0.65rem;
+    font-size: 0.8rem;
+    line-height: 1.65;
+    color: var(--text2);
+    max-width: 48ch;
+  }
+
+  .food-sample {
+    align-self: flex-start;
+    margin-top: auto;
+    padding-top: 0.8rem;
+    font-size: 0.46rem;
+    letter-spacing: 0.1em;
+    color: var(--text3);
+    text-transform: uppercase;
+  }
+
+  .food-empty {
+    border: 1px dashed var(--wave1);
+    background: rgba(10, 16, 28, 0.5);
+    padding: 2rem 1.6rem;
+    max-width: 62ch;
+  }
+
+  .food-empty .mono {
+    font-size: 0.52rem;
+    letter-spacing: 0.1em;
+    color: var(--gold);
+    text-transform: uppercase;
+    margin-bottom: 0.6rem;
+  }
+
+  .food-empty p:last-child { font-size: 0.88rem; line-height: 1.75; color: var(--text2); }
+  .food-empty code { font-size: 0.8em; }
+
+  .food-next-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 2rem;
+  }
+
+  .food-next-row > p {
+    font-size: 0.55rem;
+    letter-spacing: 0.1em;
+    color: var(--text3);
+    text-transform: uppercase;
+  }
+
+  .food-next-row > div { display: flex; flex-wrap: wrap; gap: 1.4rem; justify-content: flex-end; }
+
+  .section-link {
+    font-size: 0.58rem;
+    letter-spacing: 0.08em;
+    color: var(--accent);
+    text-decoration: none;
+    border-bottom: 1px solid var(--wave2);
+    padding-bottom: 0.15rem;
+    white-space: nowrap;
+  }
+
+  .section-link:hover { color: var(--accent2); border-bottom-color: var(--accent2); }
+
+  @media (max-width: 900px) {
+    .food-intro { grid-template-columns: 1fr; gap: 2rem; }
+    .food-section-head { flex-direction: column; align-items: flex-start; gap: 0.7rem; }
+    .food-section-note { text-align: left; white-space: normal; }
+  }
+
+  @media (max-width: 640px) {
+    .food-hud { padding: 0.7rem 1.2rem; gap: 0.35rem 0.8rem; }
+    .food-grid { grid-template-columns: 1fr; }
+    .food-card { min-height: 0; }
+    .food-next-row { flex-direction: column; align-items: flex-start; gap: 1rem; }
+    .food-next-row > div { justify-content: flex-start; }
+  }
+</style>

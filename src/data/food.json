@@ -1,0 +1,81 @@
+{
+  "schema": 1,
+  "updated": "2026-12-14",
+  "generatedFrom": "sample",
+  "places": [
+    {
+      "id": "sample-ramen-bar",
+      "name": "Sample Ramen Bar",
+      "city": "Toronto",
+      "area": "Kensington Market",
+      "cuisine": "Japanese",
+      "status": "want",
+      "firstVisit": null,
+      "lastVisit": null,
+      "note": "Sample row — replace after the first Immich import.",
+      "link": null,
+      "source": "manual",
+      "sample": true
+    },
+    {
+      "id": "sample-dim-sum-house",
+      "name": "Sample Dim Sum House",
+      "city": "Markham",
+      "area": "Unionville",
+      "cuisine": "Chinese",
+      "status": "want",
+      "firstVisit": null,
+      "lastVisit": null,
+      "note": "Sample row — replace after the first Immich import.",
+      "link": null,
+      "source": "manual",
+      "sample": true
+    },
+    {
+      "id": "sample-kottu-spot",
+      "name": "Sample Kottu Spot",
+      "city": "Scarborough",
+      "area": "Woburn",
+      "cuisine": "Sri Lankan",
+      "status": "want",
+      "firstVisit": null,
+      "lastVisit": null,
+      "note": "Sample row — replace after the first Immich import.",
+      "link": null,
+      "source": "manual",
+      "sample": true
+    },
+    {
+      "id": "sample-taco-counter",
+      "name": "Sample Taco Counter",
+      "city": "Toronto",
+      "area": "Parkdale",
+      "cuisine": "Mexican",
+      "status": "want",
+      "firstVisit": null,
+      "lastVisit": null,
+      "note": "Sample row — replace after the first Immich import.",
+      "link": null,
+      "source": "manual",
+      "sample": true
+    },
+    {
+      "id": "sample-omakase",
+      "name": "Sample Omakase",
+      "city": "Toronto",
+      "area": "Yorkville",
+      "cuisine": "Japanese",
+      "status": "want",
+      "firstVisit": null,
+      "lastVisit": null,
+      "note": "Sample row — replace after the first Immich import.",
+      "link": null,
+      "source": "manual",
+      "sample": true
+    }
+  ],
+  "review": {
+    "photosWithoutGps": 0,
+    "photosWithoutVenue": 0
+  }
+}

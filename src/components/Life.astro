@@ -1,4 +1,6 @@
 ---
+import foodData from '../data/food.json';
+
 type LifeBlock = {
   label: string;
   title: string;
@@ -37,8 +39,22 @@ const blocks: LifeBlock[] = [
     body:
       'Growing up between Scarborough and Markham meant exposure to every Asian cuisine imaginable from a young age. Tamil home cooking, Japanese ramen, Chinese dim sum, Korean BBQ — all normal. I’ll splurge on a great meal. Some experiences are worth the price.',
     tags: [],
+    href: '/food/',
   },
 ];
+
+// Data-driven strip: the five most recent places imported by scripts/food-import.mjs.
+// Hidden until the first import lands, so the homepage never shows invented visits.
+const recentFood = (foodData.places ?? [])
+  .filter((place) => place.status === 'been')
+  .sort((a, b) => (b.lastVisit ?? '').localeCompare(a.lastVisit ?? ''))
+  .slice(0, 5);
+
+const monthName = (value?: string | null) => {
+  if (!value || !/^\d{4}-\d{2}$/.test(value)) return '';
+  const [year, month] = value.split('-').map(Number);
+  return `${['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][month - 1]} ${year}`;
+};
 ---
 
 <section id="life">
@@ -67,6 +83,25 @@ const blocks: LifeBlock[] = [
         </article>
       ))}
     </div>
+
+    {recentFood.length > 0 && (
+      <div class="life-recent">
+        <div class="life-recent-head">
+          <p class="mono">recently eaten</p>
+          <a href="/food/" class="mono">the full list <span aria-hidden="true">→</span></a>
+        </div>
+        <ol>
+          {recentFood.map((place, index) => (
+            <li>
+              <span class="life-recent-num mono">{String(index + 1).padStart(2, '0')}</span>
+              <span class="life-recent-name">{place.name}</span>
+              <span class="life-recent-city mono">{place.city}</span>
+              <span class="life-recent-when mono">{monthName(place.lastVisit)}</span>
+            </li>
+          ))}
+        </ol>
+      </div>
+    )}
   </div>
 </section>
 
@@ -147,8 +182,76 @@ const blocks: LifeBlock[] = [
 
   .travel-list span:hover { color: var(--moon); border-color: var(--wave2); }
 
+  .life-recent {
+    margin-top: 2rem;
+    border: 1px solid var(--line);
+    background: var(--bg2);
+  }
+
+  .life-recent-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    padding: 0.65rem 1rem;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .life-recent-head p {
+    font-size: 0.52rem;
+    letter-spacing: 0.12em;
+    color: var(--gold);
+    text-transform: uppercase;
+  }
+
+  .life-recent-head a {
+    font-size: 0.52rem;
+    letter-spacing: 0.08em;
+    color: var(--accent);
+    text-decoration: none;
+    border-bottom: 1px solid var(--wave2);
+    padding-bottom: 0.1rem;
+    white-space: nowrap;
+  }
+
+  .life-recent-head a:hover { color: var(--accent2); border-bottom-color: var(--accent2); }
+
+  .life-recent ol { list-style: none; }
+
+  .life-recent li {
+    display: grid;
+    grid-template-columns: 2.2rem minmax(0, 1fr) auto auto;
+    gap: 1rem;
+    align-items: baseline;
+    padding: 0.7rem 1rem;
+    border-top: 1px solid var(--line);
+  }
+
+  .life-recent li:first-child { border-top: 0; }
+
+  .life-recent-num { font-size: 0.5rem; color: var(--accent); }
+
+  .life-recent-name {
+    font-family: var(--serif);
+    font-size: 1.15rem;
+    font-weight: 400;
+    line-height: 1.2;
+    color: var(--text1);
+  }
+
+  .life-recent-city,
+  .life-recent-when {
+    font-size: 0.48rem;
+    letter-spacing: 0.06em;
+    color: var(--text3);
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+
   @media (max-width: 780px) {
     .life-grid { grid-template-columns: 1fr; }
     .interest-wide, .interest:last-child { grid-column: auto; }
+    .life-recent li { grid-template-columns: 1.6rem minmax(0, 1fr) auto; }
+    .life-recent-city { display: none; }
   }
 </style>
