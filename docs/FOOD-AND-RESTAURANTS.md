@@ -1,10 +1,13 @@
 # Food & restaurants: Immich → list → site → Beli
 
 **Status (2026-12-14):** page, importer, refresh script, exports and the local-only `/food/editor/`
-workbench are in place; `src/data/food.json` is populated from Immich. The importer can match photos
-without GPS against the phone's Google Timeline export when one is available (the current Pixel
-export covers 2025-11-28 → 2026-12-14); photos outside that window, matched to home/work, or without
-a confirmable OSM food venue stay in review and can be added through the editor.
+workbench are in place; `src/data/food.json` is populated from Immich. The editor now preloads the
+unresolved review rows (food thumbnails, dates, photo counts and city hints) from the public
+`src/data/food-review.json`, so no file upload is needed. The importer can match photos without GPS
+against the phone's Google Timeline export when one is available (the current Pixel export covers
+2025-11-28 → 2026-12-14); clusters still without a confirmable OSM food venue get one nearby
+Nominatim fallback lookup for the closest named food venue. Anything still unresolved stays in
+review and can be added through the editor.
 
 ## What lives where
 
@@ -12,22 +15,29 @@ a confirmable OSM food venue stay in review and can be added through the editor.
 | --- | --- | --- |
 | `src/pages/food.astro` | yes | `/food/` page: Been vs Want, grouped by city |
 | `src/pages/food/editor.astro` | yes | unlisted `/food/editor/` local-only metadata editor (noindex, not in nav) |
-| `src/scripts/food-editor.mjs` | yes | editor client logic: CSV parse, localStorage, merges, exports |
+| `src/scripts/food-editor.mjs` | yes | editor client logic: preloaded review cards, optional CSV parse, localStorage, merges, exports |
 | `src/styles/food-editor.css` | yes | editor page styles using the site tokens |
 | `src/components/Life.astro` | yes | "recently eaten" strip (last 5 `been` places, data-driven) |
 | `src/data/food.json` | yes | the public list. Month precision only: `YYYY-MM` |
-| `scripts/food-import.mjs` | yes | Immich search → EXIF → cluster → Nominatim → dedupe → exports |
+| `src/data/food-review.json` | yes | public unresolved feed for the editor: `id,kind,date,photos,city,thumbs` (no addresses/coords/placeIds/asset IDs) |
+| `public/food-review/` | yes | small public food thumbnails (~256px JPEG) referenced by `food-review.json` |
+| `scripts/food-import.mjs` | yes | Immich search → EXIF → cluster → Nominatim → nearest-venue fallback → dedupe → exports |
+| `scripts/food-review-preload.mjs` | yes | rebuilds `food-review.json` + `public/food-review/` from the private review CSV/cache and Immich |
 | `scripts/food-refresh.sh` | yes | import + commit + push `src/data/food.json` |
 | `.food-import/beli-import.csv` | **no** (gitignored) | name, address, city, first/last visit, status, note |
 | `.food-import/google-maps-want.csv` | **no** (gitignored) | name, address for the want-to-go list |
 | `.food-import/food-review.csv` | **no** (gitignored) | photos with no GPS / no confirmable venue, plus Timeline columns where matched |
-| `.food-import/{asset,nominatim}-cache.json` | **no** (gitignored) | importer caches (assets store full timestamps) |
+| `.food-import/food-review-rows.json` | **no** (gitignored) | same review rows with private Immich asset IDs, used by the preload script |
+| `.food-import/{asset,nominatim,venue-fallback}-cache.json` | **no** (gitignored) | importer caches (assets store full timestamps) |
 
 Privacy rule: the repo is public, so `food.json` contains **no coordinates, no addresses and no
-exact dates** — only city/area, month-level visits, and venue names. Exact dates and addresses are
-only in the gitignored `.food-import/` exports and in the editor's browser-local storage/private
-CSV downloads. Photos that reverse-geocode to a home/residential address with no venue name are
-never guessed onto the page; they land in `food-review.csv`.
+exact dates** — only city/area, month-level visits, and venue names. The unresolved feed
+`food-review.json` deliberately publishes only food thumbnail paths, exact photo dates, photo
+counts, row kind and city hints — **no addresses, no coordinates, no `placeId`s, no asset IDs and no
+reasons**. Exact dates with addresses and the private CSV stay in gitignored `.food-import/` and in
+the editor's browser-local storage/private CSV downloads. Photos that reverse-geocode to a
+home/residential address with no venue name are never guessed onto the public food list; they land
+in `food-review.csv` and appear as review cards.
 
 ## The flow
 
@@ -47,11 +57,16 @@ never guessed onto the page; they land in `food-review.csv`.
 5. Each cluster centroid is reverse-geocoded through Nominatim (`format=jsonv2`,
    `addressdetails`, `extratags`, `namedetails`), at most one request per 1.1 s, cached in
    `.food-import/nominatim-cache.json`. Use `NOMINATIM_URL` to point at another instance.
-6. A cluster becomes a place only when Nominatim returns a **name** and a food venue type
-   (restaurant, cafe, fast_food, bar, pub, bakery, ice cream, food court, …). Clusters with no
-   name, a residential type, or a failed lookup go to review instead. Timeline visits have no
-   place names, so Nominatim is still the name source; a matched visit with no confirmable OSM
-   food venue goes to review with its coordinates, `placeId` and `semanticType`.
+6. A cluster becomes a place when Nominatim returns a **name** and a food venue type
+   (restaurant, cafe, fast_food, bar, pub, bakery, ice cream, food court, …). For a GPS cluster
+   with no confirmable venue, the importer then searches Nominatim nearby (bounded to the cluster
+   radius, default 80 m, 1 req/s) for the closest named food venue among restaurant, cafe,
+   fast_food, bar, pub, bakery, ice_cream and food_court; if one is found it is used as the place
+   and logged/counted (`--nearest-radius <m>`, or `--no-nearest-venue` to disable). The public
+   Overpass instances are rate-limited/banned from VM505, so the fallback uses Nominatim `/search`
+   instead. Clusters that are still unresolved go to review. Timeline visits have no place names,
+   so Nominatim is still the name source; a matched visit with no confirmable OSM food venue goes
+   to review with its coordinates, `placeId` and `semanticType`.
 7. Places are deduped by normalised name + city. One row per place, with the earliest and latest
    photo month. Hand-added/editor rows (`source` not `immich`) are preserved across imports for
    both `want` and `been`, deduped by normalised name + city; imported rows keep updating their
@@ -68,8 +83,9 @@ node scripts/food-import.mjs --dry-run
 node scripts/food-import.mjs
 ```
 
-Options: `--query`, `--limit`, `--months`, `--radius`, `--recent`, `--timeline`, `--no-timeline`,
-`--timeline-window`, `--out`, `--out-dir`, `--dry-run`, `--allow-shrink`, `--verbose`, `--help`.
+Options: `--query`, `--limit`, `--months`, `--radius`, `--nearest-radius`, `--no-nearest-venue`,
+`--recent`, `--timeline`, `--no-timeline`, `--timeline-window`, `--out`, `--out-dir`, `--dry-run`,
+`--allow-shrink`, `--verbose`, `--help`.
 
 ### Immich API key
 
@@ -140,7 +156,36 @@ present, the importer first tries to resolve them to coordinates:
 
 `food-review.csv` columns: `kind,date,photos,city,lat,lon,reason,timeline_source,place_id,semantic_type`.
 The last three are populated when the cluster was resolved (or enriched) from the Timeline; GPS-only
-rows leave them blank.
+rows leave them blank. The importer also writes `.food-import/food-review-rows.json` with the same
+rows plus `assetIds` (the Immich assets behind each row), which the preload script uses to choose
+thumbnails.
+
+### Preloading the editor (`food-review.json` + thumbnails)
+
+`scripts/food-review-preload.mjs` turns the private review rows into the public feed the editor
+loads on open:
+
+```bash
+# On VM505 (or any host that can reach Immich), in a checkout of matheesan-site:
+export IMMICH_API_KEY='...'          # read-only key, never commit it
+node scripts/food-review-preload.mjs --dry-run   # check row/asset mapping
+node scripts/food-review-preload.mjs             # fetch thumbs + write public files
+# or: npm run food:preload
+```
+
+- It prefers `.food-import/food-review-rows.json` (`assetIds` per row) and falls back to
+  reconstructing asset IDs from `.food-import/asset-cache.json` (no-GPS rows by exact date;
+  no-venue rows by GPS assets within 80 m of the cluster centroid).
+- It fetches up to 2 small thumbnails per row from Immich
+  (`GET /api/assets/<id>/thumbnail?size=thumbnail`; Immich 3.4 no longer accepts `size=small`),
+  resizes them to ≤256px JPEG with sharp, and keeps the total under ~9.5 MB. No-venue rows and
+  newer dates are prioritised; stale thumbnails for resolved rows are removed.
+- Public output: `src/data/food-review.json` (array of
+  `{ id, kind: "no-gps"|"no-venue", date, photos, city, thumbs }`) and
+  `public/food-review/<rowid>-1.jpg`. Rows with no available asset IDs still appear with
+  `thumbs: []`. The private CSV/caches and API key never enter the public files.
+- The daily VM505 timer still runs `scripts/food-refresh.sh` for `food.json`; run the preload
+  script after a refresh (or manually) when the unresolved list should be republished.
 
 You can still resolve remaining review rows manually:
 
@@ -154,24 +199,30 @@ You can still resolve remaining review rows manually:
 bookmarked rather than linked from the public nav and is not in `sitemap.xml`.
 
 **Privacy and architecture:** it is a static Astro page with client-side JavaScript only. The base
-list is the public `src/data/food.json` embedded in the page; the private `food-review.csv` is read
-from a local file input; edits persist in `localStorage` for that browser. There are no uploads, no
-analytics, no backend calls and no third-party requests (the page also skips the site's Google Fonts
-link). Export files are generated locally as Blobs. `food.json` exports contain no addresses or
-coordinates; private addresses stay in browser storage and the private CSV exports.
+list is the public `src/data/food.json` embedded in the page, and the unresolved cards come from the
+public `src/data/food-review.json` embedded at build time — no upload is needed. The private
+`food-review.csv` is only an optional advanced file input; edits persist in `localStorage` for that
+browser. There are no uploads, no analytics, no backend calls and no third-party requests (the page
+also skips the site's Google Fonts link). Export files are generated locally as Blobs. `food.json`
+exports contain no addresses or coordinates; private addresses stay in browser storage and the
+private CSV exports.
 
 Workflow:
 
-1. Open `https://matheesan.ca/food/editor/` and click **choose CSV** to load the private
-   `food-review.csv` downloaded from the importer/Orca item. Rows show date, kind, photos, city,
-   reason and Timeline metadata where present.
-2. Click **use as place** on a row to prefill the form (city and visit month from the row), then
-   fill in name, area, cuisine, private address, first/last visit month, status (`been`/`want`) and
-   note. You can also click **reset to new place** to add a place manually, or **edit**/**delete**
-   existing rows.
+1. Open `https://matheesan.ca/food/editor/` — the unresolved cards are already there with food
+   thumbnails, date, photo count, kind (`no venue` / `no GPS`) and city hint. Cards are ordered
+   with no-venue and newer items first.
+2. Click **add place** on a card to prefill the form (city and visit month from the row), then fill
+   in name, area, cuisine, private address, first/last visit month, status (`been`/`want`) and
+   note. Saving the place removes the card from the unresolved list in local state (deleting the
+   place brings the card back). You can also click **reset to new place** to add a place manually,
+   or **edit**/**delete** existing places.
 3. **Merge duplicates** dedupes by normalised name + city; saving a new place whose name+city
    matches an existing row merges into that row automatically. **Reset to site data** restores the
-   places from `src/data/food.json`; **clear review upload** removes the loaded CSV rows.
+   places from `src/data/food.json`; **restore preloaded** reverts the unresolved list to the
+   embedded `food-review.json` (conversions for saved places are kept). The collapsed **Advanced**
+   section still lets you load a private `food-review.csv` locally instead, if you need the reason
+   or Timeline columns.
 4. Export:
    - `beli-import.csv` — `name,address,city,first_visit,last_visit,status,note` (same shape as the
      importer's private CSV; **private**, may contain addresses/dates),
@@ -182,6 +233,7 @@ Workflow:
 5. Send the exported `food.json` back (attach it to the Orca item) or commit it to replace
    `src/data/food.json`. The next daily refresh preserves manual rows for both `been` and `want`,
    deduped by normalised name + city, while imported rows continue to update first/last visit.
+   The private CSV exports (`beli-import.csv`, `google-maps-want.csv`) stay offline.
 
 ## Adding a want-to-go entry
 

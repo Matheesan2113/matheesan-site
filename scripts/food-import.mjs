@@ -11,9 +11,12 @@
  *        .food-import/beli-import.csv           gitignored, full dates + address (personal)
  *        .food-import/google-maps-want.csv      gitignored, name + address for want-to-go
  *        .food-import/food-review.csv           gitignored, photos without GPS / without venue
+ *        .food-import/food-review-rows.json     gitignored, same review rows + private asset IDs
  *
  * Photos without GPS are never guessed onto the list — they are grouped by date and
- * written to the review CSV. See docs/FOOD-AND-RESTAURANTS.md.
+ * written to the review CSV. Clusters with GPS but no confirmable food venue get one
+ * nearby-Nominatim fallback lookup for the closest named food venue. See
+ * docs/FOOD-AND-RESTAURANTS.md.
  *
  * No dependencies. Node >= 22.
  */
@@ -56,6 +59,10 @@ Options:
   --limit <n>             max assets to look at (default 1500; smart search mixes in videos)
   --months <n>            override FOOD_MAX_AGE_MONTHS
   --radius <metres>       GPS cluster radius (default 80)
+  --nearest-radius <m>    fallback search radius for the nearest named food venue
+                          around a GPS cluster Nominatim could not confirm (default 80;
+                          0 or --no-nearest-venue disables the lookup)
+  --no-nearest-venue      disable the nearest-venue fallback
   --recent <n>            fallback: scan this many recent assets if smart search is
                           unavailable or empty (default 0 = off; can include non-food)
   --timeline <path>       Google Timeline JSON for matching no-GPS photos
@@ -82,6 +89,7 @@ const config = {
   limit: positive(value('limit', '1500'), 1500),
   months: positive(value('months', process.env.FOOD_MAX_AGE_MONTHS || '0'), 0),
   radius: positive(value('radius', '80'), 80),
+  nearestVenueRadius: flag('no-nearest-venue') ? 0 : positive(value('nearest-radius', '80'), 80),
   recent: positive(value('recent', '0'), 0),
   nominatimUrl: (process.env.NOMINATIM_URL || 'https://nominatim.openstreetmap.org').replace(/\/+$/, ''),
   userAgent: process.env.NOMINATIM_USER_AGENT || 'matheesan-food-import/1.0 (+https://matheesan.ca)',
@@ -592,17 +600,26 @@ const summarizeTimeline = (photos) => {
 /* ── Nominatim ──────────────────────────────────────────────── */
 
 const geocodeCacheFile = path.join(config.outDir, 'nominatim-cache.json');
+const venueCacheFile = path.join(config.outDir, 'venue-fallback-cache.json');
 let geocodeCache = {};
+let venueCache = {};
 let geocodeRequests = 0;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+let lastNominatimRequestAt = 0;
+
+// Nominatim policy: absolute maximum 1 request/second, cache, identify the app.
+const nominatimPause = async () => {
+  const wait = lastNominatimRequestAt + 1_100 - Date.now();
+  if (wait > 0) await sleep(wait);
+  lastNominatimRequestAt = Date.now();
+};
 
 async function reverseGeocode(lat, lon) {
   const key = `${lat.toFixed(5)},${lon.toFixed(5)}`;
   if (geocodeCache[key]) return geocodeCache[key];
 
-  // Nominatim policy: absolute maximum 1 request/second, cache, identify the app.
-  await sleep(1_100);
+  await nominatimPause();
   const url = new URL('/reverse', config.nominatimUrl);
   url.searchParams.set('format', 'jsonv2');
   url.searchParams.set('lat', lat.toFixed(6));
@@ -636,6 +653,102 @@ const FOOD_TYPES = new Set([
   'bakery', 'confectionery', 'deli', 'dessert', 'juice', 'tea', 'coffee', 'food_hall',
   'coffee_shop', 'bistro', 'food', 'canteen', 'diner', 'steak_house', 'pizzeria',
 ]);
+
+const NEAREST_FOOD_TYPES = new Set([
+  'restaurant', 'cafe', 'fast_food', 'bar', 'pub', 'bakery', 'ice_cream', 'food_court',
+]);
+
+const NEAREST_SEARCHES = [
+  { amenity: 'restaurant' },
+  { amenity: 'cafe' },
+  { amenity: 'fast_food' },
+  { amenity: 'bar' },
+  { amenity: 'pub' },
+  { amenity: 'ice_cream' },
+  { amenity: 'food_court' },
+  { q: 'bakery' },
+];
+
+async function nominatimSearch(params) {
+  await nominatimPause();
+  const url = new URL('/search', config.nominatimUrl);
+  url.searchParams.set('format', 'jsonv2');
+  url.searchParams.set('addressdetails', '1');
+  url.searchParams.set('extratags', '1');
+  url.searchParams.set('namedetails', '1');
+  url.searchParams.set('limit', '20');
+  url.searchParams.set('bounded', '1');
+  for (const [key, entry] of Object.entries(params)) url.searchParams.set(key, entry);
+
+  const response = await fetch(url, {
+    headers: {
+      'user-agent': config.userAgent,
+      accept: 'application/json',
+      'accept-language': 'en',
+    },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!response.ok) throw new Error(`Nominatim /search -> HTTP ${response.status}`);
+  const data = await response.json();
+  return Array.isArray(data) ? data : [];
+}
+
+// For a GPS cluster whose reverse geocode had no confirmable food venue, look for
+// the closest named food venue within the configured radius. Nominatim nearby
+// search is used because the public Overpass instances are rate-limited/banned
+// from this host; results are cached like reverse geocodes.
+async function nearestFoodVenue(lat, lon, radius) {
+  if (!radius || radius <= 0) return null;
+  const cacheKey = `${lat.toFixed(5)},${lon.toFixed(5)},${Math.round(radius)}`;
+  const cached = venueCache[cacheKey];
+  if (cached) return cached.place ? cached : null;
+
+  const latDelta = (radius / 111_000) * 1.05;
+  const lonDelta = (radius / (111_000 * Math.max(0.1, Math.cos((lat * Math.PI) / 180)))) * 1.05;
+  const viewbox = [
+    (lon - lonDelta).toFixed(6),
+    (lat + latDelta).toFixed(6),
+    (lon + lonDelta).toFixed(6),
+    (lat - latDelta).toFixed(6),
+  ].join(',');
+  const origin = { lat, lon };
+  let best = null;
+  let failed = 0;
+
+  for (const search of NEAREST_SEARCHES) {
+    let results;
+    try {
+      results = await nominatimSearch({ ...search, viewbox });
+    } catch (error) {
+      failed += 1;
+      log(`! nearest-venue ${search.amenity || search.q}: ${error.message}`);
+      continue;
+    }
+    for (const result of results) {
+      if (!result?.lat || !result?.lon) continue;
+      const venue = readVenue(result);
+      if (!venue.name || venue.nonFood || !venue.foodType || !NEAREST_FOOD_TYPES.has(venue.foodType)) continue;
+      const distance = haversine(origin, { lat: Number(result.lat), lon: Number(result.lon) });
+      if (distance > radius) continue;
+      if (!best || distance < best.distance) {
+        best = {
+          distance,
+          place: {
+            ...venue,
+            source: 'nominatim-nearby',
+            osmType: result.osm_type || null,
+            osmId: result.osm_id || null,
+          },
+        };
+      }
+    }
+  }
+
+  if (failed === NEAREST_SEARCHES.length) return null;
+  if (!best && failed > 0) return null;
+  venueCache[cacheKey] = best ?? { place: null };
+  return best;
+}
 
 const NON_FOOD_TYPES = new Set([
   'house', 'residential', 'apartment', 'flats', 'dormitory', 'hotel', 'hostel', 'school',
@@ -757,6 +870,7 @@ async function main() {
 
   if (existsSync(assetCacheFile)) assetCache = await readJson(assetCacheFile, {});
   if (existsSync(geocodeCacheFile)) geocodeCache = await readJson(geocodeCacheFile, {});
+  if (existsSync(venueCacheFile)) venueCache = await readJson(venueCacheFile, {});
 
   let timeline = null;
   if (config.timeline) {
@@ -885,6 +999,7 @@ async function main() {
       city: '',
       lat: '',
       lon: '',
+      assetIds: [detail.id],
       reason: timelineReviewReason(detail.timelineStatus),
     });
   }
@@ -892,6 +1007,8 @@ async function main() {
   const imported = new Map();
   let geocoded = 0;
   let geocodeFailures = 0;
+  let nearestVenueClusters = 0;
+  let nearestVenuePhotos = 0;
   let timelinePhotosInVenue = 0;
   let timelinePhotosInReview = 0;
   const timelineVenueKeys = new Set();
@@ -917,12 +1034,29 @@ async function main() {
         lat: cluster.centroid.lat.toFixed(5),
         lon: cluster.centroid.lon.toFixed(5),
         ...timelineInfo,
+        assetIds: cluster.photos.map((photo) => photo.id),
         reason: error.message,
       });
       continue;
     }
 
-    const venue = readVenue(geocode);
+    let venue = readVenue(geocode);
+    let nearestFallback = null;
+    const hasGpsPhoto = cluster.photos.some((photo) => photo.origin === 'gps');
+    if ((!venue.name || venue.nonFood || !venue.foodType) && hasGpsPhoto && config.nearestVenueRadius > 0) {
+      nearestFallback = await nearestFoodVenue(cluster.centroid.lat, cluster.centroid.lon, config.nearestVenueRadius);
+      if (nearestFallback) {
+        venue = { ...nearestFallback.place };
+        nearestVenueClusters += 1;
+        nearestVenuePhotos += cluster.photos.length;
+        if (config.verbose) {
+          log(
+            `  nearest venue: ${venue.name} — ${Math.round(nearestFallback.distance)} m ` +
+              `(${cluster.photos.length} photo${cluster.photos.length === 1 ? '' : 's'})`,
+          );
+        }
+      }
+    }
     if (!venue.name || venue.nonFood || !venue.foodType) {
       const reason = !venue.name
         ? 'no venue name from reverse geocode (possibly home)'
@@ -938,6 +1072,7 @@ async function main() {
         lat: cluster.centroid.lat.toFixed(5),
         lon: cluster.centroid.lon.toFixed(5),
         ...timelineInfo,
+        assetIds: cluster.photos.map((photo) => photo.id),
         reason,
       });
       if (config.verbose) log(`  review: ${venue.name || '(unnamed)'} — ${reason}`);
@@ -986,6 +1121,7 @@ async function main() {
   }
 
   await writeJson(geocodeCacheFile, geocodeCache);
+  await writeJson(venueCacheFile, venueCache);
 
   const importedPlaces = [...imported.values()].map((place) => ({
     id: slugify(`${place.name} ${place.city}`),
@@ -1079,8 +1215,10 @@ async function main() {
   for (const item of review.filter((entry) => entry.kind === 'no-gps')) {
     const key = `${item.date}\u0000${item.reason}`;
     const existing = noGpsByDate.get(key);
-    if (existing) existing.photos += 1;
-    else {
+    if (existing) {
+      existing.photos += 1;
+      existing.assetIds.push(...(item.assetIds ?? []));
+    } else {
       noGpsByDate.set(key, {
         kind: 'no-gps',
         date: item.date,
@@ -1088,6 +1226,7 @@ async function main() {
         city: '',
         lat: '',
         lon: '',
+        assetIds: [...(item.assetIds ?? [])],
         reason: item.reason,
       });
     }
@@ -1142,6 +1281,8 @@ async function main() {
     noVenue: output.review.photosWithoutVenue,
     geocoded,
     failed: geocodeFailures,
+    nearestVenueClusters,
+    nearestVenuePhotos,
     source,
     timelineEnabled: Boolean(timeline),
     timelineMatched: timelineMatched.length,
@@ -1180,6 +1321,43 @@ async function main() {
     ['kind', 'date', 'photos', 'city', 'lat', 'lon', 'reason', 'timeline_source', 'place_id', 'semantic_type'],
     reviewRows,
   );
+  const reviewHash = (text) => {
+    let hash = 5381;
+    for (let index = 0; index < text.length; index += 1) {
+      hash = ((hash << 5) + hash + text.charCodeAt(index)) >>> 0;
+    }
+    return hash.toString(36);
+  };
+  const usedReviewIds = new Set();
+  const privateReviewRows = reviewRows.map((row) => {
+    const base = `review-${reviewHash([row.kind, row.date, row.city, row.lat, row.lon, row.reason].join('|'))}`;
+    let id = base;
+    let suffix = 2;
+    while (usedReviewIds.has(id)) {
+      id = `${base}-${suffix}`;
+      suffix += 1;
+    }
+    usedReviewIds.add(id);
+    return {
+      id,
+      kind: row.kind,
+      date: row.date,
+      photos: row.photos,
+      city: row.city || null,
+      lat: row.lat || null,
+      lon: row.lon || null,
+      reason: row.reason || '',
+      timeline_source: row.timeline_source || '',
+      place_id: row.place_id || '',
+      semantic_type: row.semantic_type || '',
+      assetIds: [...new Set(row.assetIds ?? [])],
+    };
+  });
+  await writeJson(path.join(config.outDir, 'food-review-rows.json'), {
+    schema: 1,
+    updated: new Date().toISOString().slice(0, 10),
+    rows: privateReviewRows,
+  });
 
   log(
     `Wrote ${displayPath(config.out)}: ${summary.been} been, ${summary.want} want, ` +
@@ -1193,8 +1371,14 @@ async function main() {
         `${summary.timelineNoMatch} no nearby point.`,
     );
   }
+  if (summary.nearestVenueClusters > 0) {
+    log(
+      `  Nearest-venue fallback resolved ${summary.nearestVenueClusters} cluster${summary.nearestVenueClusters === 1 ? '' : 's'} ` +
+        `(${summary.nearestVenuePhotos} photo${summary.nearestVenuePhotos === 1 ? '' : 's'}).`,
+    );
+  }
   if (summary.noVenue) log(`  ${summary.noVenue} photos had no confirmable food venue and went to review.`);
-  log(`Private exports: ${displayPath(config.outDir)}/{beli-import,google-maps-want,food-review}.csv`);
+  log(`Private exports: ${displayPath(config.outDir)}/{beli-import,google-maps-want,food-review}.csv, food-review-rows.json`);
 }
 
 try {
