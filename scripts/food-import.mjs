@@ -1020,24 +1020,51 @@ async function main() {
     );
   }
 
-  const manual = (previous.places ?? []).filter((place) => place.status === 'want' && place.source !== 'immich');
-  for (const place of manual) {
+  const manualRows = (previous.places ?? []).filter((place) => place.source !== 'immich');
+  for (const place of manualRows) {
     if (!place.name || !place.city) {
       throw new Error(
-        `Manual want row in ${displayPath(config.out)} needs both "name" and "city" (offending id: ${place.id ?? 'missing'}).`,
+        `Manual row in ${displayPath(config.out)} needs both "name" and "city" (offending id: ${place.id ?? 'missing'}).`,
       );
     }
   }
-  const manualSamples = manual.filter((place) => place.sample);
-  const manualReal = manual.filter((place) => !place.sample);
+  const manualSamples = manualRows.filter((place) => place.sample);
+  const manualReal = manualRows.filter((place) => !place.sample);
 
-  // Real imports replace placeholder rows; hand-added want rows always survive.
+  // Real imports replace placeholder rows; hand-added/editor rows (want AND been) survive.
   const keepManual = importedPlaces.length > 0 ? manualReal : [...manualReal, ...manualSamples];
-  const taken = new Set(importedPlaces.map((place) => dedupeKey(place.name, place.city)));
-  const merged = [
-    ...importedPlaces,
-    ...keepManual.filter((place) => !taken.has(dedupeKey(place.name, place.city))),
-  ];
+  const publicManual = (place) => ({
+    id: place.id ?? '',
+    name: place.name,
+    city: place.city,
+    area: place.area ?? null,
+    cuisine: place.cuisine ?? null,
+    status: place.status === 'been' ? 'been' : 'want',
+    firstVisit: place.firstVisit ?? null,
+    lastVisit: place.lastVisit ?? null,
+    note: place.note ?? null,
+    link: place.link ?? null,
+    source: place.source || 'manual',
+    ...(Object.prototype.hasOwnProperty.call(place, 'sample') ? { sample: Boolean(place.sample) } : {}),
+  });
+  const merged = [...importedPlaces];
+  const mergedByKey = new Map(importedPlaces.map((place) => [dedupeKey(place.name, place.city), place]));
+  for (const rawPlace of keepManual) {
+    const place = publicManual(rawPlace);
+    const key = dedupeKey(place.name, place.city);
+    const existing = mergedByKey.get(key);
+    if (existing) {
+      // Imported rows keep their updated visit months; fill any public metadata
+      // missing from the import rather than emitting a duplicate.
+      if (!existing.note && place.note) existing.note = place.note;
+      if (!existing.link && place.link) existing.link = place.link;
+      if (!existing.area && place.area) existing.area = place.area;
+      if (!existing.cuisine && place.cuisine) existing.cuisine = place.cuisine;
+      continue;
+    }
+    mergedByKey.set(key, place);
+    merged.push(place);
+  }
 
   const sortPlaces = (a, b) => {
     if (a.status !== b.status) return a.status === 'been' ? -1 : 1;
@@ -1086,8 +1113,8 @@ async function main() {
       name: place.name,
       address: isImported ? detail?.address ?? '' : place.address ?? [place.area, place.city].filter(Boolean).join(', '),
       city: place.city,
-      first_visit: isImported ? detail?.firstDate ?? '' : '',
-      last_visit: isImported ? detail?.lastDate ?? '' : '',
+      first_visit: isImported ? detail?.firstDate ?? '' : place.firstVisit ?? '',
+      last_visit: isImported ? detail?.lastDate ?? '' : place.lastVisit ?? '',
       status: place.status,
       note: place.note ?? (isImported ? `Imported from ${detail?.photos ?? 1} food photo${detail?.photos === 1 ? '' : 's'}; add a note.` : ''),
     };
