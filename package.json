@@ -13,12 +13,15 @@
     "food:import": "node scripts/food-import.mjs",
     "food:refresh": "bash scripts/food-refresh.sh",
     "deploy": "astro build && gh-pages -d dist -b gh-pages",
-    "food:preload": "node scripts/food-review-preload.mjs"
+    "food:preload": "node scripts/food-review-preload.mjs",
+    "test:editor": "node scripts/test-food-editor.mjs",
+    "test:pipeline": "node scripts/test-food-pipeline.mjs"
   },
   "dependencies": {
     "astro": "^6.0.8"
   },
   "devDependencies": {
-    "gh-pages": "^6.3.0"
+    "gh-pages": "^6.3.0",
+    "jsdom": "^26.1.0"
   }
 }

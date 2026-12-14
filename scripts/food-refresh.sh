@@ -59,19 +59,25 @@ if [ "${FOOD_SKIP_GIT:-0}" != "1" ]; then
 fi
 
 TIMELINE_FILE="${FOOD_TIMELINE_FILE:-/srv/food-import/Timeline_pixel.json}"
-timeline_args=()
+DISCARD_FILE="${FOOD_DISCARD_FILE:-/srv/food-import/discard.json}"
+extra_args=()
 has_timeline_arg=0
+has_discard_arg=0
 for arg in "$@"; do
   case "$arg" in
     --timeline|--no-timeline) has_timeline_arg=1 ;;
+    --discard|--no-discard) has_discard_arg=1 ;;
   esac
 done
 if [ "$has_timeline_arg" -eq 0 ] && [ -f "$TIMELINE_FILE" ]; then
-  timeline_args+=(--timeline "$TIMELINE_FILE")
+  extra_args+=(--timeline "$TIMELINE_FILE")
+fi
+if [ "$has_discard_arg" -eq 0 ] && [ -f "$DISCARD_FILE" ]; then
+  extra_args+=(--discard "$DISCARD_FILE")
 fi
 
-if [ "${#timeline_args[@]}" -gt 0 ]; then
-  node scripts/food-import.mjs "${timeline_args[@]}" "$@"
+if [ "${#extra_args[@]}" -gt 0 ]; then
+  node scripts/food-import.mjs "${extra_args[@]}" "$@"
 else
   node scripts/food-import.mjs "$@"
 fi

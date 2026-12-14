@@ -12,6 +12,7 @@
  *        .food-import/google-maps-want.csv      gitignored, name + address for want-to-go
  *        .food-import/food-review.csv           gitignored, photos without GPS / without venue
  *        .food-import/food-review-rows.json     gitignored, same review rows + private asset IDs
+ *        .food-import/places-assets.json        gitignored, place id -> Immich asset IDs
  *
  * Photos without GPS are never guessed onto the list — they are grouped by date and
  * written to the review CSV. Clusters matched to Timeline visits are resolved with
@@ -22,6 +23,7 @@
  * No dependencies. Node >= 22.
  */
 
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -57,6 +59,8 @@ Environment:
   FOOD_MAX_AGE_MONTHS     only import photos newer than this (0 = no cutoff)
   FOOD_TIMELINE_FILE      Google Timeline JSON (default /srv/food-import/Timeline_pixel.json
                           when that file exists)
+  FOOD_DISCARD_FILE       private discard JSON (default /srv/food-import/discard.json
+                          when that file exists); assets/rows listed there are excluded
 
 Options:
   --query <text>          Immich smart-search query (default "food")
@@ -74,6 +78,9 @@ Options:
                           unavailable or empty (default 0 = off; can include non-food)
   --timeline <path>       Google Timeline JSON for matching no-GPS photos
   --no-timeline           disable Timeline matching (even if the default file exists)
+  --discard <path>        private discard JSON {assetIds,rows} to exclude from clusters
+                          and review (default /srv/food-import/discard.json if present)
+  --no-discard            ignore the default discard file
   --timeline-window <min> nearest Timeline point window in minutes (default 30)
   --out <path>            public JSON (default src/data/food.json)
   --out-dir <path>        private working dir (default .food-import)
@@ -88,6 +95,9 @@ Options:
 const DEFAULT_TIMELINE_PATH = '/srv/food-import/Timeline_pixel.json';
 const timelineFlag = value('timeline', null);
 const timelineEnv = process.env.FOOD_TIMELINE_FILE || null;
+const DEFAULT_DISCARD_PATH = '/srv/food-import/discard.json';
+const discardFlag = value('discard', null);
+const discardEnv = process.env.FOOD_DISCARD_FILE || null;
 
 const config = {
   immichUrl: (process.env.IMMICH_URL || 'http://10.0.30.11:2283').replace(/\/+$/, ''),
@@ -113,6 +123,15 @@ const config = {
           ? DEFAULT_TIMELINE_PATH
           : null,
   timelineWindowMs: positive(value('timeline-window', '30'), 30) * 60 * 1000,
+  discard: flag('no-discard')
+    ? null
+    : discardFlag
+      ? path.resolve(ROOT, discardFlag)
+      : discardEnv
+        ? path.resolve(ROOT, discardEnv)
+        : existsSync(DEFAULT_DISCARD_PATH)
+          ? DEFAULT_DISCARD_PATH
+          : null,
   out: path.resolve(ROOT, value('out', 'src/data/food.json')),
   outDir: path.resolve(ROOT, value('out-dir', '.food-import')),
   dryRun: flag('dry-run'),
@@ -125,6 +144,10 @@ const displayPath = (file) => {
   const relative = path.relative(ROOT, file);
   return relative.startsWith('..') ? file : relative;
 };
+// Public-safe photo token derived from an Immich asset id. The editor can export
+// per-photo discards without ever seeing the private asset id, and the importer
+// computes the same token from each candidate asset to match it.
+const photoKey = (assetId) => createHash('sha256').update(`food-photo:${assetId}`).digest('hex').slice(0, 12);
 
 /* ── Small file helpers ──────────────────────────────────────── */
 
@@ -1183,6 +1206,41 @@ async function main() {
     log(`Places: Google Places API enabled (cap ${config.placesCap} calls/run, cached in ${displayPath(placesCacheFile)}).`);
   }
 
+  const discardedAssetIds = new Set();
+  const discardedRows = new Set();
+  if (config.discard) {
+    if (!existsSync(config.discard)) {
+      throw new Error(`Discard file not found: ${displayPath(config.discard)}`);
+    }
+    let rawDiscard;
+    try {
+      rawDiscard = JSON.parse(await readFile(config.discard, 'utf8'));
+    } catch (error) {
+      throw new Error(`Cannot read discard file ${displayPath(config.discard)}: ${error.message}`);
+    }
+    if (!rawDiscard || typeof rawDiscard !== 'object') {
+      throw new Error(`Discard file ${displayPath(config.discard)} must be a JSON object with assetIds and rows arrays.`);
+    }
+    for (const entry of Array.isArray(rawDiscard.assetIds) ? rawDiscard.assetIds : []) {
+      const text = String(entry ?? '').trim();
+      if (text) discardedAssetIds.add(text);
+    }
+    for (const entry of Array.isArray(rawDiscard.rows) ? rawDiscard.rows : []) {
+      const text = String(entry ?? '').trim();
+      if (text) discardedRows.add(text);
+    }
+    log(
+      `Discard ${displayPath(config.discard)}: ${compact(discardedAssetIds.size)} asset/photo id${discardedAssetIds.size === 1 ? '' : 's'}, ` +
+        `${compact(discardedRows.size)} row${discardedRows.size === 1 ? '' : 's'} excluded.`,
+    );
+  } else {
+    log('Discard: not configured; nothing excluded.');
+  }
+  const isDiscardedAsset = (assetId) => {
+    const id = String(assetId);
+    return discardedAssetIds.has(id) || discardedAssetIds.has(photoKey(id));
+  };
+
   let timeline = null;
   if (config.timeline) {
     if (!existsSync(config.timeline)) {
@@ -1226,8 +1284,13 @@ async function main() {
 
   const details = [];
   let done = 0;
+  let discardedAssets = 0;
   await mapLimit(assets, 4, async (asset) => {
     try {
+      if (isDiscardedAsset(asset.id)) {
+        discardedAssets += 1;
+        return;
+      }
       const detail = await loadAssetDetail(asset.id);
       if (!detail) return;
       detail.date = isoDate(detail.date);
@@ -1244,6 +1307,10 @@ async function main() {
   });
 
   await writeJson(assetCacheFile, assetCache);
+
+  if (discardedAssets) {
+    log(`Discard: skipped ${compact(discardedAssets)} asset${discardedAssets === 1 ? '' : 's'} before clustering/review.`);
+  }
 
   if (!details.length) {
     throw new Error('None of the returned assets had a usable date. Nothing was written.');
@@ -1326,7 +1393,11 @@ async function main() {
   let googleNearbyPhotos = 0;
   let timelinePhotosInVenue = 0;
   let timelinePhotosInReview = 0;
+  let discardedClusters = 0;
+  let discardedClusterPhotos = 0;
   const timelineVenueKeys = new Set();
+  const placeIdFor = (venue) =>
+    slugify(`${venue.name} ${venue.city}`) || `place-${shortHash(`${venue.name}|${venue.city}`)}`;
 
   for (const [index, cluster] of clusters.entries()) {
     const dates = cluster.photos.map((photo) => photo.date).sort();
@@ -1429,6 +1500,16 @@ async function main() {
       continue;
     }
 
+    const placeId = placeIdFor(venue);
+    if (discardedRows.has(placeId)) {
+      discardedClusters += 1;
+      discardedClusterPhotos += cluster.photos.length;
+      if (config.verbose) {
+        log(`  discarded place: ${venue.name} — ${venue.city || '?'} (${cluster.photos.length} photo${cluster.photos.length === 1 ? '' : 's'})`);
+      }
+      continue;
+    }
+
     const key = dedupeKey(venue.name, venue.city);
     if (timelinePhotosInCluster > 0) {
       timelinePhotosInVenue += timelinePhotosInCluster;
@@ -1437,6 +1518,7 @@ async function main() {
     const first = dates[0];
     const last = dates[dates.length - 1];
 
+    const clusterAssetIds = cluster.photos.map((photo) => String(photo.id));
     const existing = imported.get(key);
     if (existing) {
       existing.firstDate = existing.firstDate < first ? existing.firstDate : first;
@@ -1445,8 +1527,10 @@ async function main() {
       existing.cuisine = existing.cuisine || venue.cuisine;
       existing.website = existing.website || venue.website;
       existing.area = existing.area || venue.area;
+      existing.assetIds.push(...clusterAssetIds);
     } else {
       imported.set(key, {
+        id: placeId,
         name: venue.name,
         city: venue.city || 'Unknown',
         area: venue.area || '',
@@ -1456,6 +1540,7 @@ async function main() {
         firstDate: first,
         lastDate: last,
         photos: cluster.photos.length,
+        assetIds: clusterAssetIds,
       });
     }
 
@@ -1475,7 +1560,7 @@ async function main() {
   await writeJson(venueCacheFile, venueCache);
 
   const importedPlaces = [...imported.values()].map((place) => ({
-    id: slugify(`${place.name} ${place.city}`) || `place-${shortHash(`${place.name}|${place.city}`)}`,
+    id: place.id,
     name: place.name,
     city: place.city,
     area: place.area || null,
@@ -1487,9 +1572,15 @@ async function main() {
     link: place.website || null,
     source: 'immich',
   }));
+  const placesAssets = {};
+  for (const place of imported.values()) {
+    placesAssets[place.id] = [...new Set(place.assetIds ?? [])];
+  }
 
   const previous = await readJson(config.out, { places: [], review: {}, generatedFrom: 'sample' });
-  const previousImported = (previous.places ?? []).filter((place) => place.status === 'been' && place.source === 'immich');
+  const previousImportedAll = (previous.places ?? []).filter((place) => place.status === 'been' && place.source === 'immich');
+  // Rows the owner explicitly discarded should not trip the shrink guard.
+  const previousImported = previousImportedAll.filter((place) => !discardedRows.has(String(place.id ?? '')));
   if (importedPlaces.length === 0 && previousImported.length > 0) {
     throw new Error(
       'No places could be confirmed this run, so the existing imported list was kept. ' +
@@ -1507,7 +1598,9 @@ async function main() {
     );
   }
 
-  const manualRows = (previous.places ?? []).filter((place) => place.source !== 'immich');
+  const manualRows = (previous.places ?? []).filter(
+    (place) => place.source !== 'immich' && !discardedRows.has(String(place.id ?? '')),
+  );
   for (const place of manualRows) {
     if (!place.name || !place.city) {
       throw new Error(
@@ -1583,16 +1676,48 @@ async function main() {
     }
   }
 
+  const reviewHash = (text) => {
+    let hash = 5381;
+    for (let index = 0; index < text.length; index += 1) {
+      hash = ((hash << 5) + hash + text.charCodeAt(index)) >>> 0;
+    }
+    return hash.toString(36);
+  };
+  const reviewProvisional = [
+    ...[...noGpsByDate.values()].sort(
+      (a, b) => b.date.localeCompare(a.date) || a.reason.localeCompare(b.reason),
+    ),
+    ...review.filter((entry) => entry.kind !== 'no-gps'),
+  ];
+  const usedReviewIds = new Set();
+  const assignedReviewRows = reviewProvisional.map((row) => {
+    const base = `review-${reviewHash([row.kind, row.date, row.city, row.lat, row.lon, row.reason].join('|'))}`;
+    let id = base;
+    let suffix = 2;
+    while (usedReviewIds.has(id)) {
+      id = `${base}-${suffix}`;
+      suffix += 1;
+    }
+    usedReviewIds.add(id);
+    return { ...row, id };
+  });
+  const discardedReviewRows = assignedReviewRows.filter((row) => discardedRows.has(row.id));
+  const reviewRows = assignedReviewRows.filter((row) => !discardedRows.has(row.id));
+  const reviewNoGpsPhotos = reviewRows
+    .filter((row) => row.kind === 'no-gps')
+    .reduce((sum, row) => sum + (Number(row.photos) || 0), 0);
+  const reviewNoVenuePhotos = reviewRows
+    .filter((row) => row.kind === 'no-venue' || row.kind === 'geocode-failed')
+    .reduce((sum, row) => sum + (Number(row.photos) || 0), 0);
+
   const output = {
     schema: 1,
     updated: new Date().toISOString().slice(0, 10),
     generatedFrom: importedPlaces.length > 0 ? 'immich' : (previous.generatedFrom === 'immich' ? 'immich' : 'sample'),
     places: merged,
     review: {
-      photosWithoutGps: withoutGps.length,
-      photosWithoutVenue: review
-        .filter((entry) => entry.kind === 'no-venue' || entry.kind === 'geocode-failed')
-        .reduce((sum, entry) => sum + entry.photos, 0),
+      photosWithoutGps: reviewNoGpsPhotos,
+      photosWithoutVenue: reviewNoVenuePhotos,
     },
   };
 
@@ -1617,19 +1742,17 @@ async function main() {
       address: place.address ?? [place.area, place.city].filter(Boolean).join(', '),
     }));
 
-  const reviewRows = [
-    ...[...noGpsByDate.values()].sort(
-      (a, b) => b.date.localeCompare(a.date) || a.reason.localeCompare(b.reason),
-    ),
-    ...review.filter((entry) => entry.kind !== 'no-gps'),
-  ];
-
   const summary = {
     been: merged.filter((place) => place.status === 'been').length,
     want: merged.filter((place) => place.status === 'want').length,
     review: reviewRows.length,
-    noGps: withoutGps.length,
-    noVenue: output.review.photosWithoutVenue,
+    noGps: reviewNoGpsPhotos,
+    noVenue: reviewNoVenuePhotos,
+    discardedAssets,
+    discardedRows: discardedRows.size,
+    discardedReviewRows: discardedReviewRows.length,
+    discardedClusters,
+    discardedClusterPhotos,
     geocoded,
     failed: geocodeFailures,
     nearestVenueClusters,
@@ -1672,6 +1795,12 @@ async function main() {
           `${summary.googleDetailsClusters} details + ${summary.googleNearbyClusters} nearby cluster(s) resolved.`,
       );
     }
+    if (summary.discardedAssets || summary.discardedRows) {
+      log(
+        `  Discard (dry run): ${summary.discardedAssets} asset(s), ${summary.discardedReviewRows} review row(s), ` +
+          `${summary.discardedClusters} place cluster(s) excluded.`,
+      );
+    }
     if (summary.placesDisabledReason) log(`  Places disabled: ${summary.placesDisabledReason}`);
     if (summary.placesErrors.length) log(`  Places errors: ${summary.placesErrors.join('; ')}`);
     return;
@@ -1689,43 +1818,26 @@ async function main() {
     ['kind', 'date', 'photos', 'city', 'lat', 'lon', 'reason', 'timeline_source', 'place_id', 'semantic_type'],
     reviewRows,
   );
-  const reviewHash = (text) => {
-    let hash = 5381;
-    for (let index = 0; index < text.length; index += 1) {
-      hash = ((hash << 5) + hash + text.charCodeAt(index)) >>> 0;
-    }
-    return hash.toString(36);
-  };
-  const usedReviewIds = new Set();
-  const privateReviewRows = reviewRows.map((row) => {
-    const base = `review-${reviewHash([row.kind, row.date, row.city, row.lat, row.lon, row.reason].join('|'))}`;
-    let id = base;
-    let suffix = 2;
-    while (usedReviewIds.has(id)) {
-      id = `${base}-${suffix}`;
-      suffix += 1;
-    }
-    usedReviewIds.add(id);
-    return {
-      id,
-      kind: row.kind,
-      date: row.date,
-      photos: row.photos,
-      city: row.city || null,
-      lat: row.lat || null,
-      lon: row.lon || null,
-      reason: row.reason || '',
-      timeline_source: row.timeline_source || '',
-      place_id: row.place_id || '',
-      semantic_type: row.semantic_type || '',
-      assetIds: [...new Set(row.assetIds ?? [])],
-    };
-  });
+  const privateReviewRows = reviewRows.map((row) => ({
+    id: row.id,
+    kind: row.kind,
+    date: row.date,
+    photos: row.photos,
+    city: row.city || null,
+    lat: row.lat || null,
+    lon: row.lon || null,
+    reason: row.reason || '',
+    timeline_source: row.timeline_source || '',
+    place_id: row.place_id || '',
+    semantic_type: row.semantic_type || '',
+    assetIds: [...new Set(row.assetIds ?? [])],
+  }));
   await writeJson(path.join(config.outDir, 'food-review-rows.json'), {
     schema: 1,
     updated: new Date().toISOString().slice(0, 10),
     rows: privateReviewRows,
   });
+  await writeJson(path.join(config.outDir, 'places-assets.json'), placesAssets);
 
   log(
     `Wrote ${displayPath(config.out)}: ${summary.been} been, ${summary.want} want, ` +
@@ -1758,7 +1870,16 @@ async function main() {
     );
   }
   if (summary.noVenue) log(`  ${summary.noVenue} photos had no confirmable food venue and went to review.`);
-  log(`Private exports: ${displayPath(config.outDir)}/{beli-import,google-maps-want,food-review}.csv, food-review-rows.json`);
+  if (summary.discardedAssets || summary.discardedRows) {
+    log(
+      `  Discard: skipped ${summary.discardedAssets} asset(s), ${summary.discardedReviewRows} review row(s), ` +
+        `${summary.discardedClusters} place cluster(s) (${summary.discardedClusterPhotos} photo(s)).`,
+    );
+  }
+  log(
+    `Private exports: ${displayPath(config.outDir)}/{beli-import,google-maps-want,food-review}.csv, ` +
+      `food-review-rows.json, places-assets.json`,
+  );
 }
 
 try {
