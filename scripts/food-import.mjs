@@ -14,8 +14,9 @@
  *        .food-import/food-review-rows.json     gitignored, same review rows + private asset IDs
  *
  * Photos without GPS are never guessed onto the list — they are grouped by date and
- * written to the review CSV. Clusters with GPS but no confirmable food venue get one
- * nearby-Nominatim fallback lookup for the closest named food venue. See
+ * written to the review CSV. Clusters matched to Timeline visits are resolved with
+ * Google Places Place Details when GOOGLE_PLACES_API_KEY is set; no-venue GPS clusters
+ * try Google Nearby Search first and then the OSM nearby-Nominatim fallback. See
  * docs/FOOD-AND-RESTAURANTS.md.
  *
  * No dependencies. Node >= 22.
@@ -48,6 +49,9 @@ if (flag('help') || flag('h')) {
 Environment:
   IMMICH_URL              default http://10.0.30.11:2283
   IMMICH_API_KEY          required (Immich -> Settings -> API Keys)
+  GOOGLE_PLACES_API_KEY   optional Google Places API (New) key; when set, Google
+                          Place Details / Nearby Search resolve Timeline visits and
+                          no-venue GPS clusters before OSM fallback
   NOMINATIM_URL           default https://nominatim.openstreetmap.org
   NOMINATIM_USER_AGENT    default matheesan-food-import/1.0 (+https://matheesan.ca)
   FOOD_MAX_AGE_MONTHS     only import photos newer than this (0 = no cutoff)
@@ -63,6 +67,9 @@ Options:
                           around a GPS cluster Nominatim could not confirm (default 80;
                           0 or --no-nearest-venue disables the lookup)
   --no-nearest-venue      disable the nearest-venue fallback
+  --places-cap <n>        max Google Places network calls per run (default 150; cache
+                          hits are free and do not count)
+  --no-google-places      ignore GOOGLE_PLACES_API_KEY and use OSM only
   --recent <n>            fallback: scan this many recent assets if smart search is
                           unavailable or empty (default 0 = off; can include non-food)
   --timeline <path>       Google Timeline JSON for matching no-GPS photos
@@ -90,6 +97,9 @@ const config = {
   months: positive(value('months', process.env.FOOD_MAX_AGE_MONTHS || '0'), 0),
   radius: positive(value('radius', '80'), 80),
   nearestVenueRadius: flag('no-nearest-venue') ? 0 : positive(value('nearest-radius', '80'), 80),
+  googlePlacesKey: process.env.GOOGLE_PLACES_API_KEY || '',
+  googlePlacesDisabled: flag('no-google-places'),
+  placesCap: positive(value('places-cap', '150'), 150),
   recent: positive(value('recent', '0'), 0),
   nominatimUrl: (process.env.NOMINATIM_URL || 'https://nominatim.openstreetmap.org').replace(/\/+$/, ''),
   userAgent: process.env.NOMINATIM_USER_AGENT || 'matheesan-food-import/1.0 (+https://matheesan.ca)',
@@ -813,6 +823,289 @@ const normaliseWebsite = (raw) => {
   }
 };
 
+/* ── Google Places (New) ─────────────────────────────────────── */
+
+const placesCacheFile = path.join(config.outDir, 'places-cache.json');
+const placesCache = { schema: 1, details: {}, nearby: {} };
+let placesCacheLoaded = false;
+let placesDirty = false;
+let placesCalls = 0;
+let placesCacheHits = 0;
+let placesDisabledReason = null;
+let placesCapHit = false;
+const placesErrors = [];
+
+const PLACES_API = 'https://places.googleapis.com/v1';
+const PLACES_DETAILS_FIELDS = 'displayName,formattedAddress,types,location,primaryType';
+const PLACES_NEARBY_FIELDS =
+  'places.id,places.displayName,places.formattedAddress,places.types,places.location,places.primaryType';
+// Places API (New) Search Nearby accepts these Table A types; `food` is a
+// returned place type but is rejected as an includedTypes value.
+const PLACES_NEARBY_TYPES = ['restaurant', 'cafe', 'bakery', 'bar', 'meal_takeaway', 'meal_delivery'];
+
+const GOOGLE_FOOD_TYPES = new Set([
+  'restaurant', 'cafe', 'bakery', 'bar', 'pub', 'meal_takeaway', 'meal_delivery', 'food',
+  'food_court', 'ice_cream_shop', 'coffee_shop', 'tea_house', 'dessert_shop', 'dessert_restaurant',
+  'sandwich_shop', 'deli', 'fast_food_restaurant', 'diner', 'steak_house', 'breakfast_restaurant',
+  'brunch_restaurant', 'wine_bar', 'cocktail_bar', 'beer_garden', 'brewery', 'brewpub',
+  'bar_and_grill', 'juice_shop', 'donut_shop', 'bagel_shop', 'candy_store', 'chocolate_shop',
+  'confectionery', 'bistro', 'pizzeria',
+]);
+
+const GOOGLE_NON_FOOD_TYPES = new Set([
+  'hotel', 'lodging', 'point_of_interest', 'establishment', 'store', 'supermarket',
+  'convenience_store', 'gas_station', 'shopping_mall', 'tourist_attraction', 'park', 'school',
+  'university', 'hospital', 'train_station', 'transit_station', 'airport', 'atm', 'bank',
+  'parking', 'night_club', 'casino', 'stadium', 'zoo', 'church', 'pharmacy', 'library',
+  'museum', 'movie_theater', 'gym', 'spa', 'clothing_store', 'shoe_store', 'book_store',
+  'electronics_store', 'hardware_store', 'furniture_store', 'home_goods_store', 'florist',
+]);
+
+const isGoogleFoodType = (type) => {
+  if (!type || typeof type !== 'string') return false;
+  if (GOOGLE_NON_FOOD_TYPES.has(type)) return false;
+  if (GOOGLE_FOOD_TYPES.has(type)) return true;
+  if (/_(restaurant|food|food_court|eatery|bistro|grill|diner|pizzeria|steakhouse|brewery|brewpub|bar|pub|cafe|bakery)$/.test(type)) {
+    return true;
+  }
+  return /^(coffee_shop|tea_house|ice_cream_shop|dessert_shop|sandwich_shop|donut_shop|bagel_shop|deli)$/.test(type);
+};
+
+const googleCuisine = (primaryType, types) => {
+  const candidates = [primaryType, ...(Array.isArray(types) ? types : [])].filter(Boolean);
+  const specific =
+    candidates.find((entry) => /_restaurant$/.test(entry) && entry !== 'restaurant') ||
+    candidates.find((entry) =>
+      ['coffee_shop', 'cafe', 'bakery', 'bar', 'pub', 'ice_cream_shop', 'dessert_shop', 'sandwich_shop', 'tea_house', 'deli', 'fast_food_restaurant', 'food_court', 'meal_takeaway', 'meal_delivery'].includes(entry),
+    ) ||
+    primaryType;
+  if (!specific || ['restaurant', 'food', 'food_court', 'point_of_interest', 'establishment'].includes(specific)) return null;
+  const label = String(specific)
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (character) => character.toUpperCase())
+    .replace(/ Restaurant$/, '')
+    .trim();
+  return label || null;
+};
+
+const googleVenueFromPlace = (place, fallbackVenue = {}, source = 'google-places') => {
+  const name = String(place?.displayName?.text ?? '').trim();
+  const types = (Array.isArray(place?.types) ? place.types : []).map(String);
+  const primaryType = String(place?.primaryType ?? '').trim();
+  const foodType = [primaryType, ...types].find(isGoogleFoodType) ?? null;
+  if (!name || !foodType) return null;
+  const lat = Number(place?.location?.latitude);
+  const lon = Number(place?.location?.longitude);
+  return {
+    name,
+    city: String(fallbackVenue?.city ?? '').trim(),
+    area: String(fallbackVenue?.area ?? '').trim(),
+    foodType,
+    nonFood: false,
+    cuisine: googleCuisine(primaryType, types) || null,
+    address: String(place?.formattedAddress ?? fallbackVenue?.address ?? '').trim(),
+    website: null,
+    source,
+    googlePlaceId: String(place?.id ?? ''),
+    primaryType: primaryType || null,
+    lat: Number.isFinite(lat) ? lat : null,
+    lon: Number.isFinite(lon) ? lon : null,
+  };
+};
+
+const googlePlacesAvailable = () =>
+  Boolean(config.googlePlacesKey) && !config.googlePlacesDisabled && !placesDisabledReason;
+
+const placesErrorMessage = async (response) => {
+  try {
+    const body = await response.json();
+    return String(body?.error?.message || body?.error?.status || JSON.stringify(body)).slice(0, 300);
+  } catch {
+    return String(response.statusText || '').slice(0, 300);
+  }
+};
+
+const recordPlacesError = (label, status, message) => {
+  const entry = `${label}: ${status ? `HTTP ${status} ` : ''}${message}`.trim();
+  if (placesErrors.length < 20) placesErrors.push(entry);
+  log(`! Places ${entry}`);
+  const text = String(message || '').toLowerCase();
+  const fatal =
+    status === 401 ||
+    status === 403 ||
+    status === 429 ||
+    (status === 400 &&
+      /api key|not authorized|not enabled|disabled|billing|permission|referer|restriction|invalid.*key/i.test(text));
+  if (fatal && !placesDisabledReason) {
+    placesDisabledReason = `${status ? `HTTP ${status}: ` : ''}${message}`;
+    log(`! Places: disabling further Google Places calls (${placesDisabledReason}); continuing with OSM only.`);
+  }
+};
+
+const canCallPlaces = () => {
+  if (!googlePlacesAvailable()) return false;
+  if (placesCalls >= config.placesCap) {
+    if (!placesCapHit) {
+      placesCapHit = true;
+      log(`! Places: call cap reached (${config.placesCap}); skipping further Google Places lookups.`);
+    }
+    return false;
+  }
+  return true;
+};
+
+const loadPlacesCache = async () => {
+  if (placesCacheLoaded) return;
+  placesCacheLoaded = true;
+  const saved = await readJson(placesCacheFile, null);
+  if (!saved || typeof saved !== 'object') return;
+  placesCache.details = saved.details && typeof saved.details === 'object' ? saved.details : {};
+  placesCache.nearby = saved.nearby && typeof saved.nearby === 'object' ? saved.nearby : {};
+};
+
+const savePlacesCache = async () => {
+  if (!placesDirty) return;
+  await writeJson(placesCacheFile, {
+    schema: 1,
+    updated: new Date().toISOString().slice(0, 10),
+    details: placesCache.details,
+    nearby: placesCache.nearby,
+  });
+  placesDirty = false;
+};
+
+async function googlePlaceDetails(placeId) {
+  if (!googlePlacesAvailable()) return null;
+  await loadPlacesCache();
+  const cached = placesCache.details[placeId];
+  if (cached) {
+    placesCacheHits += 1;
+    return cached.data ?? null;
+  }
+  if (!canCallPlaces()) return null;
+
+  placesCalls += 1;
+  let response;
+  try {
+    const url = new URL(`${PLACES_API}/places/${encodeURIComponent(placeId)}`);
+    url.searchParams.set('fields', PLACES_DETAILS_FIELDS);
+    url.searchParams.set('languageCode', 'en');
+    response = await fetch(url, {
+      headers: { 'X-Goog-Api-Key': config.googlePlacesKey, accept: 'application/json' },
+      signal: AbortSignal.timeout(25_000),
+    });
+  } catch (error) {
+    recordPlacesError(`details ${placeId}`, 0, error.message);
+    return null;
+  }
+  if (!response.ok) {
+    recordPlacesError(`details ${placeId}`, response.status, await placesErrorMessage(response));
+    return null;
+  }
+  const data = await response.json();
+  placesCache.details[placeId] = { fetchedAt: new Date().toISOString(), data };
+  placesDirty = true;
+  if (placesCalls % 5 === 0) await savePlacesCache();
+  if (config.verbose) log(`  places details: ${data?.displayName?.text || placeId}`);
+  return data;
+}
+
+async function googleNearbyPlaces(lat, lon, radius) {
+  if (!googlePlacesAvailable() || !radius || radius <= 0) return [];
+  await loadPlacesCache();
+  const key = `${lat.toFixed(5)},${lon.toFixed(5)},${Math.round(radius)}`;
+  const cached = placesCache.nearby[key];
+  if (cached) {
+    placesCacheHits += 1;
+    return Array.isArray(cached.data?.places) ? cached.data.places : [];
+  }
+  if (!canCallPlaces()) return [];
+
+  placesCalls += 1;
+  let response;
+  try {
+    response = await fetch(`${PLACES_API}/places:searchNearby`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Goog-Api-Key': config.googlePlacesKey,
+        'X-Goog-FieldMask': PLACES_NEARBY_FIELDS,
+        accept: 'application/json',
+      },
+      body: JSON.stringify({
+        includedTypes: PLACES_NEARBY_TYPES,
+        maxResultCount: 3,
+        rankPreference: 'DISTANCE',
+        locationRestriction: { circle: { center: { latitude: lat, longitude: lon }, radius: Math.max(1, Math.round(radius)) } },
+        languageCode: 'en',
+      }),
+      signal: AbortSignal.timeout(25_000),
+    });
+  } catch (error) {
+    recordPlacesError(`nearby ${key}`, 0, error.message);
+    return [];
+  }
+  if (!response.ok) {
+    recordPlacesError(`nearby ${key}`, response.status, await placesErrorMessage(response));
+    return [];
+  }
+  const data = await response.json();
+  placesCache.nearby[key] = {
+    fetchedAt: new Date().toISOString(),
+    lat,
+    lon,
+    radius: Math.round(radius),
+    data,
+  };
+  placesDirty = true;
+  if (placesCalls % 5 === 0) await savePlacesCache();
+  if (config.verbose) log(`  places nearby: ${(data?.places ?? []).length} result(s) around ${key}`);
+  return Array.isArray(data?.places) ? data.places : [];
+}
+
+async function resolveTimelineGoogleVenue(cluster, fallbackVenue) {
+  if (!googlePlacesAvailable()) return null;
+  const placeIds = [
+    ...new Set(cluster.photos.map((photo) => photo.timeline?.placeId).filter(Boolean)),
+  ];
+  if (!placeIds.length) return null;
+  let best = null;
+  for (const placeId of placeIds) {
+    if (!googlePlacesAvailable()) break;
+    const details = await googlePlaceDetails(placeId);
+    const venue = details ? googleVenueFromPlace(details, fallbackVenue, 'google-details') : null;
+    if (!venue) continue;
+    venue.googlePlaceId = placeId;
+    const distance =
+      Number.isFinite(venue.lat) && Number.isFinite(venue.lon)
+        ? haversine(cluster.centroid, { lat: venue.lat, lon: venue.lon })
+        : Infinity;
+    if (!best || distance < best.distance) best = { venue, placeId, distance };
+  }
+  return best;
+}
+
+async function resolveNearbyGoogleVenue(cluster, fallbackVenue) {
+  if (!googlePlacesAvailable() || !config.nearestVenueRadius || config.nearestVenueRadius <= 0) return null;
+  const places = await googleNearbyPlaces(
+    cluster.centroid.lat,
+    cluster.centroid.lon,
+    config.nearestVenueRadius,
+  );
+  let best = null;
+  for (const place of places) {
+    const venue = googleVenueFromPlace(place, fallbackVenue, 'google-nearby');
+    if (!venue) continue;
+    const distance =
+      Number.isFinite(venue.lat) && Number.isFinite(venue.lon)
+        ? haversine(cluster.centroid, { lat: venue.lat, lon: venue.lon })
+        : Infinity;
+    if (distance > config.nearestVenueRadius) continue;
+    if (!best || distance < best.distance) best = { venue, placeId: venue.googlePlaceId, distance };
+  }
+  return best;
+}
+
 /* ── Clustering and dedupe ──────────────────────────────────── */
 
 function clusterPhotos(photos) {
@@ -857,7 +1150,17 @@ const slugify = (text) =>
     .replace(/^-+|-+$/g, '')
     .slice(0, 64);
 
-const dedupeKey = (name, city) => `${name.toLowerCase().replace(/[^a-z0-9]/g, '')}|${city.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+const shortHash = (text) => {
+  let hash = 5381;
+  for (let index = 0; index < text.length; index += 1) {
+    hash = ((hash << 5) + hash + text.charCodeAt(index)) >>> 0;
+  }
+  return hash.toString(36);
+};
+
+// Unicode-aware so non-Latin venue names in the same city do not collapse to "|city".
+const dedupeKey = (name, city) =>
+  `${String(name ?? '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')}|${String(city ?? '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')}`;
 
 /* ── Main ───────────────────────────────────────────────────── */
 
@@ -871,6 +1174,14 @@ async function main() {
   if (existsSync(assetCacheFile)) assetCache = await readJson(assetCacheFile, {});
   if (existsSync(geocodeCacheFile)) geocodeCache = await readJson(geocodeCacheFile, {});
   if (existsSync(venueCacheFile)) venueCache = await readJson(venueCacheFile, {});
+  if (existsSync(placesCacheFile)) await loadPlacesCache();
+  if (!config.googlePlacesKey) {
+    log('Places: GOOGLE_PLACES_API_KEY not set; using OSM only.');
+  } else if (config.googlePlacesDisabled) {
+    log('Places: disabled by --no-google-places; using OSM only.');
+  } else {
+    log(`Places: Google Places API enabled (cap ${config.placesCap} calls/run, cached in ${displayPath(placesCacheFile)}).`);
+  }
 
   let timeline = null;
   if (config.timeline) {
@@ -1009,6 +1320,10 @@ async function main() {
   let geocodeFailures = 0;
   let nearestVenueClusters = 0;
   let nearestVenuePhotos = 0;
+  let googleDetailsClusters = 0;
+  let googleDetailsPhotos = 0;
+  let googleNearbyClusters = 0;
+  let googleNearbyPhotos = 0;
   let timelinePhotosInVenue = 0;
   let timelinePhotosInReview = 0;
   const timelineVenueKeys = new Set();
@@ -1018,32 +1333,64 @@ async function main() {
     const timelineInfo = summarizeTimeline(cluster.photos);
     const timelinePhotosInCluster = cluster.photos.filter((photo) => photo.origin === 'timeline').length;
 
-    let geocode;
+    let geocode = null;
+    let geocodeError = null;
     try {
       geocode = await reverseGeocode(cluster.centroid.lat, cluster.centroid.lon);
       geocoded += 1;
     } catch (error) {
       geocodeFailures += 1;
-      timelinePhotosInReview += timelinePhotosInCluster;
+      geocodeError = error;
       log(`! cluster ${index + 1} (${cluster.centroid.lat.toFixed(4)}, ${cluster.centroid.lon.toFixed(4)}): ${error.message}`);
-      review.push({
-        kind: 'geocode-failed',
-        date: dates[dates.length - 1],
-        photos: cluster.photos.length,
-        city: '',
-        lat: cluster.centroid.lat.toFixed(5),
-        lon: cluster.centroid.lon.toFixed(5),
-        ...timelineInfo,
-        assetIds: cluster.photos.map((photo) => photo.id),
-        reason: error.message,
-      });
-      continue;
     }
 
-    let venue = readVenue(geocode);
-    let nearestFallback = null;
+    const fallbackVenue = geocode ? readVenue(geocode) : null;
+    let venue = fallbackVenue;
     const hasGpsPhoto = cluster.photos.some((photo) => photo.origin === 'gps');
-    if ((!venue.name || venue.nonFood || !venue.foodType) && hasGpsPhoto && config.nearestVenueRadius > 0) {
+
+    // Timeline-matched visits: Google Place Details is the primary name/address
+    // source (unique placeIds are cached, so repeated visits are free).
+    const timelineGoogle = await resolveTimelineGoogleVenue(cluster, fallbackVenue);
+    if (timelineGoogle) {
+      venue = { ...timelineGoogle.venue };
+      googleDetailsClusters += 1;
+      googleDetailsPhotos += cluster.photos.length;
+      if (config.verbose) {
+        log(
+          `  google details: ${venue.name} — ${Math.round(timelineGoogle.distance)} m ` +
+            `(${cluster.photos.length} photo${cluster.photos.length === 1 ? '' : 's'})`,
+        );
+      }
+    }
+
+    // GPS clusters still without a confirmed venue: Google Nearby Search (New)
+    // first, then the OSM nearby-Nominatim fallback.
+    if (
+      (!venue || !venue.name || venue.nonFood || !venue.foodType) &&
+      hasGpsPhoto &&
+      config.nearestVenueRadius > 0 &&
+      googlePlacesAvailable()
+    ) {
+      const googleNearby = await resolveNearbyGoogleVenue(cluster, fallbackVenue);
+      if (googleNearby) {
+        venue = { ...googleNearby.venue };
+        googleNearbyClusters += 1;
+        googleNearbyPhotos += cluster.photos.length;
+        if (config.verbose) {
+          log(
+            `  google nearby: ${venue.name} — ${Math.round(googleNearby.distance)} m ` +
+              `(${cluster.photos.length} photo${cluster.photos.length === 1 ? '' : 's'})`,
+          );
+        }
+      }
+    }
+
+    let nearestFallback = null;
+    if (
+      (!venue || !venue.name || venue.nonFood || !venue.foodType) &&
+      hasGpsPhoto &&
+      config.nearestVenueRadius > 0
+    ) {
       nearestFallback = await nearestFoodVenue(cluster.centroid.lat, cluster.centroid.lon, config.nearestVenueRadius);
       if (nearestFallback) {
         venue = { ...nearestFallback.place };
@@ -1057,25 +1404,28 @@ async function main() {
         }
       }
     }
-    if (!venue.name || venue.nonFood || !venue.foodType) {
-      const reason = !venue.name
-        ? 'no venue name from reverse geocode (possibly home)'
-        : venue.nonFood
-          ? `not a food venue (${venue.foodType || 'residential'})`
-          : 'could not confirm a food venue';
+
+    if (!venue || !venue.name || venue.nonFood || !venue.foodType) {
+      const reason = geocodeError
+        ? geocodeError.message
+        : !venue.name
+          ? 'no venue name from reverse geocode (possibly home)'
+          : venue.nonFood
+            ? `not a food venue (${venue.foodType || 'residential'})`
+            : 'could not confirm a food venue';
       timelinePhotosInReview += timelinePhotosInCluster;
       review.push({
-        kind: 'no-venue',
+        kind: geocodeError ? 'geocode-failed' : 'no-venue',
         date: dates[dates.length - 1],
         photos: cluster.photos.length,
-        city: venue.city,
+        city: venue?.city || '',
         lat: cluster.centroid.lat.toFixed(5),
         lon: cluster.centroid.lon.toFixed(5),
         ...timelineInfo,
         assetIds: cluster.photos.map((photo) => photo.id),
         reason,
       });
-      if (config.verbose) log(`  review: ${venue.name || '(unnamed)'} — ${reason}`);
+      if (config.verbose) log(`  review: ${venue?.name || '(unnamed)'} — ${reason}`);
       continue;
     }
 
@@ -1114,17 +1464,18 @@ async function main() {
     }
   }
 
-  if (clusters.length > 0 && geocoded === 0) {
+  if (clusters.length > 0 && geocoded === 0 && imported.size === 0) {
     throw new Error(
       `All ${clusters.length} reverse-geocode requests failed${geocodeFailures ? ` (${geocodeFailures} errors)` : ''}. Nothing was written; check Nominatim reachability.`,
     );
   }
 
+  await savePlacesCache();
   await writeJson(geocodeCacheFile, geocodeCache);
   await writeJson(venueCacheFile, venueCache);
 
   const importedPlaces = [...imported.values()].map((place) => ({
-    id: slugify(`${place.name} ${place.city}`),
+    id: slugify(`${place.name} ${place.city}`) || `place-${shortHash(`${place.name}|${place.city}`)}`,
     name: place.name,
     city: place.city,
     area: place.area || null,
@@ -1283,6 +1634,15 @@ async function main() {
     failed: geocodeFailures,
     nearestVenueClusters,
     nearestVenuePhotos,
+    googleDetailsClusters,
+    googleDetailsPhotos,
+    googleNearbyClusters,
+    googleNearbyPhotos,
+    placesCalls,
+    placesCacheHits,
+    placesCapHit,
+    placesDisabledReason,
+    placesErrors: placesErrors.slice(0, 10),
     source,
     timelineEnabled: Boolean(timeline),
     timelineMatched: timelineMatched.length,
@@ -1306,6 +1666,14 @@ async function main() {
           `${summary.timelinePhotosInReview} stay in review.`,
       );
     }
+    if (summary.placesCalls || summary.placesCacheHits) {
+      log(
+        `  Google Places (dry run): ${summary.placesCalls} call(s), ${summary.placesCacheHits} cache hit(s), ` +
+          `${summary.googleDetailsClusters} details + ${summary.googleNearbyClusters} nearby cluster(s) resolved.`,
+      );
+    }
+    if (summary.placesDisabledReason) log(`  Places disabled: ${summary.placesDisabledReason}`);
+    if (summary.placesErrors.length) log(`  Places errors: ${summary.placesErrors.join('; ')}`);
     return;
   }
 
@@ -1371,6 +1739,18 @@ async function main() {
         `${summary.timelineNoMatch} no nearby point.`,
     );
   }
+  if (summary.googleDetailsClusters > 0 || summary.googleNearbyClusters > 0 || summary.placesCalls > 0 || summary.placesCacheHits > 0) {
+    log(
+      `  Google Places: ${summary.placesCalls} call(s) (${summary.placesCacheHits} cache hit${summary.placesCacheHits === 1 ? '' : 's'}); ` +
+        `${summary.googleDetailsClusters} Timeline cluster${summary.googleDetailsClusters === 1 ? '' : 's'} ` +
+        `(${summary.googleDetailsPhotos} photo${summary.googleDetailsPhotos === 1 ? '' : 's'}) via Place Details, ` +
+        `${summary.googleNearbyClusters} GPS cluster${summary.googleNearbyClusters === 1 ? '' : 's'} ` +
+        `(${summary.googleNearbyPhotos} photo${summary.googleNearbyPhotos === 1 ? '' : 's'}) via Nearby Search.`,
+    );
+  }
+  if (summary.placesCapHit) log(`  Google Places call cap hit at ${config.placesCap}; remaining clusters fell back to OSM/review.`);
+  if (summary.placesDisabledReason) log(`  Google Places disabled: ${summary.placesDisabledReason}`);
+  if (summary.placesErrors.length) log(`  Google Places errors: ${summary.placesErrors.join('; ')}`);
   if (summary.nearestVenueClusters > 0) {
     log(
       `  Nearest-venue fallback resolved ${summary.nearestVenueClusters} cluster${summary.nearestVenueClusters === 1 ? '' : 's'} ` +

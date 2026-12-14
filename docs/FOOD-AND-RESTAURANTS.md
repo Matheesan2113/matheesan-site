@@ -5,9 +5,10 @@ workbench are in place; `src/data/food.json` is populated from Immich. The edito
 unresolved review rows (food thumbnails, dates, photo counts and city hints) from the public
 `src/data/food-review.json`, so no file upload is needed. The importer can match photos without GPS
 against the phone's Google Timeline export when one is available (the current Pixel export covers
-2025-11-28 → 2026-12-14); clusters still without a confirmable OSM food venue get one nearby
-Nominatim fallback lookup for the closest named food venue. Anything still unresolved stays in
-review and can be added through the editor.
+2025-11-28 → 2026-12-14). When `GOOGLE_PLACES_API_KEY` is configured, Timeline-matched visits are
+resolved with Google Places Place Details and no-venue GPS clusters try Google Nearby Search before
+falling back to OSM/Nominatim. Anything still unresolved stays in review and can be added through
+the editor.
 
 ## What lives where
 
@@ -21,14 +22,14 @@ review and can be added through the editor.
 | `src/data/food.json` | yes | the public list. Month precision only: `YYYY-MM` |
 | `src/data/food-review.json` | yes | public unresolved feed for the editor: `id,kind,date,photos,city,thumbs` (no addresses/coords/placeIds/asset IDs) |
 | `public/food-review/` | yes | small public food thumbnails (~256px JPEG) referenced by `food-review.json` |
-| `scripts/food-import.mjs` | yes | Immich search → EXIF → cluster → Nominatim → nearest-venue fallback → dedupe → exports |
+| `scripts/food-import.mjs` | yes | Immich search → EXIF → cluster → Google Places → OSM/Nominatim fallback → dedupe → exports |
 | `scripts/food-review-preload.mjs` | yes | rebuilds `food-review.json` + `public/food-review/` from the private review CSV/cache and Immich |
 | `scripts/food-refresh.sh` | yes | import + commit + push `src/data/food.json` |
 | `.food-import/beli-import.csv` | **no** (gitignored) | name, address, city, first/last visit, status, note |
 | `.food-import/google-maps-want.csv` | **no** (gitignored) | name, address for the want-to-go list |
 | `.food-import/food-review.csv` | **no** (gitignored) | photos with no GPS / no confirmable venue, plus Timeline columns where matched |
 | `.food-import/food-review-rows.json` | **no** (gitignored) | same review rows with private Immich asset IDs, used by the preload script |
-| `.food-import/{asset,nominatim,venue-fallback}-cache.json` | **no** (gitignored) | importer caches (assets store full timestamps) |
+| `.food-import/{asset,nominatim,venue-fallback,places}-cache.json` | **no** (gitignored) | importer caches: assets (full timestamps), OSM geocodes, OSM nearby fallback, and every Google Places response (details + nearby) |
 
 Privacy rule: the repo is public, so `food.json` contains **no coordinates, no addresses and no
 exact dates** — only city/area, month-level visits, and venue names. The unresolved feed
@@ -56,36 +57,51 @@ in `food-review.csv` and appear as review cards.
    (default 80 m), sorted by date/time.
 5. Each cluster centroid is reverse-geocoded through Nominatim (`format=jsonv2`,
    `addressdetails`, `extratags`, `namedetails`), at most one request per 1.1 s, cached in
-   `.food-import/nominatim-cache.json`. Use `NOMINATIM_URL` to point at another instance.
-6. A cluster becomes a place when Nominatim returns a **name** and a food venue type
-   (restaurant, cafe, fast_food, bar, pub, bakery, ice cream, food court, …). For a GPS cluster
-   with no confirmable venue, the importer then searches Nominatim nearby (bounded to the cluster
-   radius, default 80 m, 1 req/s) for the closest named food venue among restaurant, cafe,
-   fast_food, bar, pub, bakery, ice_cream and food_court; if one is found it is used as the place
-   and logged/counted (`--nearest-radius <m>`, or `--no-nearest-venue` to disable). The public
-   Overpass instances are rate-limited/banned from VM505, so the fallback uses Nominatim `/search`
-   instead. Clusters that are still unresolved go to review. Timeline visits have no place names,
-   so Nominatim is still the name source; a matched visit with no confirmable OSM food venue goes
-   to review with its coordinates, `placeId` and `semanticType`.
-7. Places are deduped by normalised name + city. One row per place, with the earliest and latest
+   `.food-import/nominatim-cache.json`. Use `NOMINATIM_URL` to point at another instance. OSM
+   supplies city/area hints and the fallback venue name.
+6. **Google Places (New), when `GOOGLE_PLACES_API_KEY` is set:** Timeline-matched visits
+   (`topCandidate.placeId`; home/work visits are skipped earlier) are resolved with Place Details
+   (`GET https://places.googleapis.com/v1/places/<placeId>` with fields
+   `displayName,formattedAddress,types,location,primaryType`). Only food venues are kept (types
+   such as restaurant, cafe, bakery, bar, meal_takeaway, meal_delivery, food, coffee_shop, …).
+   Google's display name/address/types are preferred for those clusters; OSM still provides
+   city/area and remains the fallback when Google returns no food venue, the key is missing, or a
+   call fails. For a GPS cluster still without a confirmable venue, Nearby Search (New)
+   (`POST https://places.googleapis.com/v1/places:searchNearby`, max 3 results within
+   `--nearest-radius` metres, default 80 m, `rankPreference: DISTANCE`) names the closest food
+   place. Nearby `includedTypes` uses `restaurant, cafe, bakery, bar, meal_takeaway,
+   meal_delivery`; `food` is a returned type but is rejected by the API as an included type.
+   **Cost controls:** every successful response is cached in `.food-import/places-cache.json`
+   (details keyed by `placeId`, nearby keyed by rounded coordinates + radius), cache hits are free,
+   and network calls are capped at `--places-cap` (default 150) per run. On an API error (restricted
+   key, API not enabled, quota) the importer logs the exact error, stops further Places calls and
+   continues with OSM only; `--no-google-places` forces OSM-only.
+7. If Google Places was unavailable or found nothing, a GPS cluster with no confirmable OSM venue
+   uses the Nominatim nearby fallback (bounded to the cluster radius, 1 req/s, closest named food
+   venue among restaurant, cafe, fast_food, bar, pub, bakery, ice_cream and food_court;
+   `--nearest-radius <m>`, `--no-nearest-venue` to disable). The public Overpass instances are
+   rate-limited/banned from VM505, so that fallback uses Nominatim `/search` instead. Clusters
+   that are still unresolved go to review with their coordinates, `placeId` and `semanticType`
+   where matched from Timeline.
+8. Places are deduped by normalised name + city. One row per place, with the earliest and latest
    photo month. Hand-added/editor rows (`source` not `immich`) are preserved across imports for
    both `want` and `been`, deduped by normalised name + city; imported rows keep updating their
    first/last visit months and fill any missing public metadata from a matching manual row. Sample
    rows are dropped once a real import finds at least one place.
-8. Outputs are written atomically.
+9. Outputs are written atomically.
 
 Run it:
 
 ```bash
 # On VM505 (or any host that can reach Immich), in a checkout of matheesan-site:
-export IMMICH_API_KEY='...'          # read-only key, never commit it
+source ~/.config/matheesan-food/env   # exports IMMICH_API_KEY and GOOGLE_PLACES_API_KEY
 node scripts/food-import.mjs --dry-run
 node scripts/food-import.mjs
 ```
 
 Options: `--query`, `--limit`, `--months`, `--radius`, `--nearest-radius`, `--no-nearest-venue`,
-`--recent`, `--timeline`, `--no-timeline`, `--timeline-window`, `--out`, `--out-dir`, `--dry-run`,
-`--allow-shrink`, `--verbose`, `--help`.
+`--places-cap`, `--no-google-places`, `--recent`, `--timeline`, `--no-timeline`,
+`--timeline-window`, `--out`, `--out-dir`, `--dry-run`, `--allow-shrink`, `--verbose`, `--help`.
 
 ### Immich API key
 
@@ -104,6 +120,26 @@ Two supported places to keep it:
   Do not run the import as root just for this; the import only needs network + the repo.
 
 If the value is empty, the importer exits with a clear error and changes nothing.
+
+### Google Places API key
+
+`GOOGLE_PLACES_API_KEY` is optional and lives next to `IMMICH_API_KEY` in the same mode-600
+`~/.config/matheesan-food/env` on VM505 (the refresh script sources it automatically):
+
+```sh
+IMMICH_API_KEY=...
+GOOGLE_PLACES_API_KEY=...
+```
+
+Enable **Places API (New)** in the Google Cloud project and restrict the key to that API; billing
+must be enabled. Never commit the key or put it in the repo. The importer never prints it.
+
+**Cost note:** Place Details calls are made once per unique Timeline `placeId` (cached forever in
+`.food-import/places-cache.json`) and Nearby Search calls once per unique coordinate cluster that
+would otherwise go to review. `--places-cap` defaults to 150 billed calls per run; cache hits do
+not count and cost nothing. Use `--no-google-places` for an OSM-only dry run, or delete/inspect
+the private cache file. If the key is missing, restricted, or the API is not enabled, the importer
+logs the exact API error once, stops further Google calls, and continues with OSM only.
 
 ## Beli and Google Maps: what the exports can and cannot do
 
@@ -348,12 +384,16 @@ to the importer and never commits.
 - **`IMMICH_API_KEY is not set`** — export it or put it in `FOOD_ENV_FILE` (mode 600).
 - **`Timeline file not found`** — unset `FOOD_TIMELINE_FILE`, pass an existing `--timeline` path,
   or use `--no-timeline`.
+- **Google Places errors** — the importer logs `! Places ...` with the API message (for example
+  key restricted / API not enabled / billing) and then continues OSM-only; `GOOGLE_PLACES_API_KEY`
+  missing is reported at startup. Run `--no-google-places` to skip Places deliberately.
 - **`No assets returned by smart search`** — check Immich's machine-learning container; try
   `--query "restaurant"` or the explicit `--recent 100` fallback.
 - **Everything landed in review** — Nominatim may be unreachable or rate-limiting. The cache makes
   a retry cheap; check `user-agent` and the 1 req/s limit.
-- **A real restaurant is missing** — it may have no OSM name or be tagged as a non-food venue.
-  Add it manually as a `been` row (without a rating) or improve the OSM data.
+- **A real restaurant is missing** — it may have no OSM name or be tagged as a non-food venue
+  (and no Google Places match). Add it manually as a `been` row (without a rating), improve the
+  OSM data, or check the Places cache/errors.
 - **A Timeline match is still in review** — check `food-review.csv`'s `reason`,
   `timeline_source`, `place_id` and `semantic_type` columns. Out-of-range, home/work and
   no-venue cases are expected to remain there.

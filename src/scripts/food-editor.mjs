@@ -23,9 +23,10 @@ export const slugify = (text) =>
     .slice(0, 64);
 
 export const dedupeKey = (name, city) =>
-  `${String(name ?? '').toLowerCase().replace(/[^a-z0-9]/g, '')}|${String(city ?? '')
+  `${String(name ?? '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')}|${String(city ?? '')
+    .normalize('NFKC')
     .toLowerCase()
-    .replace(/[^a-z0-9]/g, '')}`;
+    .replace(/[^\p{L}\p{N}]+/gu, '')}`;
 
 export const month = (raw) => {
   if (!raw) return null;
