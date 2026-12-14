@@ -5,9 +5,9 @@
   "places": [
     {
       "id": "",
-      "name": "ポムの樹 渋谷スペイン坂店",
-      "city": "渋谷区",
-      "area": "宇田川町",
+      "name": "立飲み酒場へそ",
+      "city": "京都市",
+      "area": "下京区",
       "cuisine": "omurice",
       "status": "been",
       "firstVisit": "2023-09",
@@ -58,6 +58,6 @@
   ],
   "review": {
     "photosWithoutGps": 944,
-    "photosWithoutVenue": 91
+    "photosWithoutVenue": 88
   }
 }
