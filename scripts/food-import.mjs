@@ -48,14 +48,19 @@ Environment:
   NOMINATIM_URL           default https://nominatim.openstreetmap.org
   NOMINATIM_USER_AGENT    default matheesan-food-import/1.0 (+https://matheesan.ca)
   FOOD_MAX_AGE_MONTHS     only import photos newer than this (0 = no cutoff)
+  FOOD_TIMELINE_FILE      Google Timeline JSON (default /srv/food-import/Timeline_pixel.json
+                          when that file exists)
 
 Options:
   --query <text>          Immich smart-search query (default "food")
-  --limit <n>             max assets to look at (default 500)
+  --limit <n>             max assets to look at (default 1500; smart search mixes in videos)
   --months <n>            override FOOD_MAX_AGE_MONTHS
   --radius <metres>       GPS cluster radius (default 80)
   --recent <n>            fallback: scan this many recent assets if smart search is
                           unavailable or empty (default 0 = off; can include non-food)
+  --timeline <path>       Google Timeline JSON for matching no-GPS photos
+  --no-timeline           disable Timeline matching (even if the default file exists)
+  --timeline-window <min> nearest Timeline point window in minutes (default 30)
   --out <path>            public JSON (default src/data/food.json)
   --out-dir <path>        private working dir (default .food-import)
   --dry-run               print what would be written, change nothing
@@ -66,16 +71,30 @@ Options:
   process.exit(0);
 }
 
+const DEFAULT_TIMELINE_PATH = '/srv/food-import/Timeline_pixel.json';
+const timelineFlag = value('timeline', null);
+const timelineEnv = process.env.FOOD_TIMELINE_FILE || null;
+
 const config = {
   immichUrl: (process.env.IMMICH_URL || 'http://10.0.30.11:2283').replace(/\/+$/, ''),
   apiKey: process.env.IMMICH_API_KEY || '',
   query: value('query', 'food'),
-  limit: positive(value('limit', '500'), 500),
+  limit: positive(value('limit', '1500'), 1500),
   months: positive(value('months', process.env.FOOD_MAX_AGE_MONTHS || '0'), 0),
   radius: positive(value('radius', '80'), 80),
   recent: positive(value('recent', '0'), 0),
   nominatimUrl: (process.env.NOMINATIM_URL || 'https://nominatim.openstreetmap.org').replace(/\/+$/, ''),
   userAgent: process.env.NOMINATIM_USER_AGENT || 'matheesan-food-import/1.0 (+https://matheesan.ca)',
+  timeline: flag('no-timeline')
+    ? null
+    : timelineFlag
+      ? path.resolve(ROOT, timelineFlag)
+      : timelineEnv
+        ? path.resolve(ROOT, timelineEnv)
+        : existsSync(DEFAULT_TIMELINE_PATH)
+          ? DEFAULT_TIMELINE_PATH
+          : null,
+  timelineWindowMs: positive(value('timeline-window', '30'), 30) * 60 * 1000,
   out: path.resolve(ROOT, value('out', 'src/data/food.json')),
   outDir: path.resolve(ROOT, value('out-dir', '.food-import')),
   dryRun: flag('dry-run'),
@@ -206,10 +225,46 @@ async function recentAssets() {
 const assetCacheFile = path.join(config.outDir, 'asset-cache.json');
 let assetCache = {};
 
+const ASSET_CACHE_TTL = 7 * 24 * 60 * 60 * 1000;
+
+// Immich may return UTC instants with an explicit offset (fileCreatedAt,
+// exifInfo.dateTimeOriginal) or a wall-clock localDateTime whose trailing "Z"
+// is not a real timezone. Parse the instant we have; naive values are UTC.
+const parseInstant = (raw) => {
+  if (!raw) return null;
+  const text = String(raw).trim();
+  if (!text) return null;
+  const hasOffset = /[zZ]$|[+-]\d{2}:?\d{2}$/.test(text);
+  const ms = Date.parse(hasOffset ? text : `${text}Z`);
+  return Number.isNaN(ms) ? null : new Date(ms).toISOString();
+};
+
+const parseUtcOffsetMinutes = (timeZone) => {
+  if (!timeZone) return null;
+  const match = /^(?:UTC|GMT)?\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?$/i.exec(String(timeZone).trim());
+  if (!match) return null;
+  const minutes = Number(match[2]) * 60 + Number(match[3] || 0);
+  return match[1] === '-' ? -minutes : minutes;
+};
+
+// localDateTime is local wall time when Immich knows exifInfo.timeZone (e.g.
+// "2026-08-19T13:52:40.865Z" + UTC+8 = 05:52:40Z). Without a timezone it
+// mirrors fileCreatedAt (UTC).
+const localWallTimeToUtc = (raw, offsetMinutes) => {
+  if (!raw) return null;
+  const wall = String(raw).trim().replace(/(?:[zZ]|[+-]\d{2}:?\d{2})$/, '');
+  const wallMs = Date.parse(`${wall}Z`);
+  if (Number.isNaN(wallMs)) return null;
+  const ms = offsetMinutes == null ? wallMs : wallMs - offsetMinutes * 60_000;
+  return new Date(ms).toISOString();
+};
+
 async function loadAssetDetail(id) {
-  const cache = assetCache; // map id -> { fetchedAt, date, lat, lon }
+  const cache = assetCache; // map id -> { fetchedAt, date, timestamp, localDateTime, timeZone, lat, lon }
   const cached = cache[id];
-  if (cached && Date.now() - cached.fetchedAt < 7 * 24 * 60 * 60 * 1000) {
+  const cachedFresh = cached && Date.now() - cached.fetchedAt < ASSET_CACHE_TTL;
+  // Old cache entries only had a date; re-fetch so Timeline matching works.
+  if (cachedFresh && cached.timestamp && !Number.isNaN(Date.parse(cached.timestamp))) {
     return cached;
   }
 
@@ -217,10 +272,28 @@ async function loadAssetDetail(id) {
   if (asset.type && asset.type !== 'IMAGE') return null;
 
   const exif = asset.exifInfo ?? {};
+  const localDateTime = asset.localDateTime ?? null;
+  const timeZone = exif.timeZone ?? null;
+  const offsetMinutes = parseUtcOffsetMinutes(timeZone);
+  const exifDate = exif.dateTimeOriginal ?? null;
+  const fileCreatedAt = asset.fileCreatedAt ?? null;
+
+  // fileCreatedAt is the canonical UTC instant; exif dateTimeOriginal is
+  // usually the same instant. Fall back to localDateTime + exif timezone.
+  const timestamp =
+    parseInstant(fileCreatedAt) ||
+    parseInstant(exifDate) ||
+    localWallTimeToUtc(localDateTime, offsetMinutes);
+  // Keep the existing calendar-date semantics (UTC date from the source field).
+  const date = isoDate(exifDate || fileCreatedAt || localDateTime);
+
   const detail = {
     id,
     fetchedAt: Date.now(),
-    date: exif.dateTimeOriginal || asset.fileCreatedAt || asset.localDateTime || null,
+    date,
+    timestamp,
+    localDateTime,
+    timeZone,
     lat: exif.latitude ?? null,
     lon: exif.longitude ?? null,
   };
@@ -281,6 +354,240 @@ const validGps = (lat, lon) =>
   Math.abs(lat) <= 90 &&
   Math.abs(lon) <= 180 &&
   !(lat === 0 && lon === 0);
+
+/* ── Google Timeline ────────────────────────────────────────── */
+
+// Timeline points look like "43.82963°, -79.3532°"; rawSignals positions use
+// the same format. Visits have no place names, only placeId/semanticType.
+const parseTimelineLatLng = (raw) => {
+  if (!raw) return null;
+  const match = /^(-?\d+(?:\.\d+)?)\s*°?\s*,\s*(-?\d+(?:\.\d+)?)\s*°?$/.exec(String(raw).trim());
+  if (!match) return null;
+  const lat = Number(match[1]);
+  const lon = Number(match[2]);
+  return validGps(lat, lon) ? { lat, lon } : null;
+};
+
+const HOME_WORK_TYPES = new Set(['INFERRED_HOME', 'INFERRED_WORK', 'WORK']);
+
+async function loadTimeline(file) {
+  let data;
+  try {
+    data = JSON.parse(await readFile(file, 'utf8'));
+  } catch (error) {
+    throw new Error(`Cannot read Timeline ${displayPath(file)}: ${error.message}`);
+  }
+
+  const visits = [];
+  const pathPoints = [];
+  const positions = [];
+  const homeWork = [];
+  let minMs = Infinity;
+  let maxMs = -Infinity;
+
+  const track = (ms) => {
+    if (!Number.isFinite(ms)) return;
+    if (ms < minMs) minMs = ms;
+    if (ms > maxMs) maxMs = ms;
+  };
+
+  for (const frequent of data.userLocationProfile?.frequentPlaces ?? []) {
+    const location = parseTimelineLatLng(frequent?.placeLocation);
+    const label = String(frequent?.label ?? '').trim().toUpperCase();
+    if (location && (label === 'HOME' || label === 'WORK')) {
+      homeWork.push({ label, placeId: frequent.placeId || null, ...location });
+    }
+  }
+
+  for (const segment of data.semanticSegments ?? []) {
+    const startMs = Date.parse(segment.startTime);
+    const endMs = Date.parse(segment.endTime);
+    track(startMs);
+    track(endMs);
+
+    if (segment.visit) {
+      const visit = segment.visit;
+      const candidate = visit.topCandidate ?? {};
+      const location = parseTimelineLatLng(candidate.placeLocation?.latLng);
+      if (Number.isFinite(startMs) && Number.isFinite(endMs) && location) {
+        visits.push({
+          startMs,
+          endMs,
+          lat: location.lat,
+          lon: location.lon,
+          semanticType: String(candidate.semanticType || 'UNKNOWN').toUpperCase(),
+          placeId: candidate.placeId || null,
+          hierarchyLevel: Number.isFinite(visit.hierarchyLevel) ? visit.hierarchyLevel : 0,
+          probability: Number.isFinite(candidate.probability) ? candidate.probability : 0,
+          visitProbability: Number.isFinite(visit.probability) ? visit.probability : 0,
+        });
+      }
+    }
+
+    for (const point of segment.timelinePath ?? []) {
+      const location = parseTimelineLatLng(point?.point);
+      const ms = Date.parse(point?.time);
+      if (location && Number.isFinite(ms)) {
+        pathPoints.push({ ms, lat: location.lat, lon: location.lon });
+        track(ms);
+      }
+    }
+  }
+
+  for (const signal of data.rawSignals ?? []) {
+    const position = signal.position;
+    if (!position) continue;
+    const location = parseTimelineLatLng(position.LatLng);
+    const ms = Date.parse(position.timestamp);
+    if (location && Number.isFinite(ms)) {
+      positions.push({
+        ms,
+        lat: location.lat,
+        lon: location.lon,
+        accuracy: Number.isFinite(position.accuracyMeters) ? position.accuracyMeters : null,
+      });
+      track(ms);
+    }
+  }
+
+  visits.sort((a, b) => a.startMs - b.startMs);
+  pathPoints.sort((a, b) => a.ms - b.ms);
+  positions.sort((a, b) => a.ms - b.ms);
+
+  return {
+    visits,
+    pathPoints,
+    positions,
+    homeWork,
+    minMs: Number.isFinite(minMs) ? minMs : null,
+    maxMs: Number.isFinite(maxMs) ? maxMs : null,
+  };
+}
+
+const nearestTimelinePoint = (points, timestampMs) => {
+  if (!points.length) return null;
+  let lo = 0;
+  let hi = points.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid].ms < timestampMs) lo = mid + 1;
+    else hi = mid;
+  }
+  let best = points[lo];
+  if (lo > 0 && Math.abs(points[lo - 1].ms - timestampMs) <= Math.abs(best.ms - timestampMs)) {
+    best = points[lo - 1];
+  }
+  return best;
+};
+
+const nearHomeOrWork = (timeline, point) => {
+  const radius = Math.max(config.radius, 80);
+  return timeline.homeWork.some((anchor) => haversine(point, anchor) <= radius);
+};
+
+const timelineMeta = (match) => ({
+  source: match.source,
+  placeId: match.placeId ?? null,
+  semanticType: match.semanticType ?? null,
+  pointTime: match.pointTime ?? null,
+  deltaMinutes: match.deltaMinutes ?? null,
+  accuracy: match.accuracy ?? null,
+});
+
+function matchTimeline(timeline, timestamp, windowMs) {
+  const timestampMs = typeof timestamp === 'number' ? timestamp : Date.parse(timestamp);
+  if (!timeline || !Number.isFinite(timestampMs)) return { status: 'no-timeline' };
+  if (timeline.minMs == null || timestampMs < timeline.minMs || timestampMs > timeline.maxMs) {
+    return { status: 'outside' };
+  }
+
+  const containing = timeline.visits.filter(
+    (visit) => visit.startMs <= timestampMs && timestampMs <= visit.endMs,
+  );
+  if (containing.length) {
+    // Overlapping visits are hierarchy levels: pick the most specific place,
+    // then the highest candidate probability.
+    containing.sort(
+      (a, b) =>
+        b.hierarchyLevel - a.hierarchyLevel ||
+        b.probability - a.probability ||
+        b.visitProbability - a.visitProbability ||
+        a.endMs - a.startMs - (b.endMs - b.startMs),
+    );
+    const visit = containing[0];
+    const homeWorkVisit =
+      HOME_WORK_TYPES.has(visit.semanticType) ||
+      (visit.placeId && timeline.homeWork.some((anchor) => anchor.placeId && anchor.placeId === visit.placeId)) ||
+      nearHomeOrWork(timeline, visit);
+    if (homeWorkVisit) {
+      return { status: 'home-work', source: 'visit', semanticType: visit.semanticType };
+    }
+    return {
+      status: 'matched',
+      source: 'visit',
+      lat: visit.lat,
+      lon: visit.lon,
+      semanticType: visit.semanticType,
+      placeId: visit.placeId,
+    };
+  }
+
+  const pathPoint = nearestTimelinePoint(timeline.pathPoints, timestampMs);
+  if (pathPoint && Math.abs(pathPoint.ms - timestampMs) <= windowMs) {
+    if (nearHomeOrWork(timeline, pathPoint)) {
+      return { status: 'home-work', source: 'timelinePath' };
+    }
+    return {
+      status: 'matched',
+      source: 'timelinePath',
+      lat: pathPoint.lat,
+      lon: pathPoint.lon,
+      pointTime: new Date(pathPoint.ms).toISOString(),
+      deltaMinutes: Math.round((timestampMs - pathPoint.ms) / 60_000),
+    };
+  }
+
+  const position = nearestTimelinePoint(timeline.positions, timestampMs);
+  if (position && Math.abs(position.ms - timestampMs) <= windowMs) {
+    if (nearHomeOrWork(timeline, position)) {
+      return { status: 'home-work', source: 'rawPosition' };
+    }
+    return {
+      status: 'matched',
+      source: 'rawPosition',
+      lat: position.lat,
+      lon: position.lon,
+      pointTime: new Date(position.ms).toISOString(),
+      deltaMinutes: Math.round((timestampMs - position.ms) / 60_000),
+      accuracy: position.accuracy,
+    };
+  }
+
+  return { status: 'no-match' };
+}
+
+const timelineReviewReason = (status) => {
+  switch (status) {
+    case 'outside':
+      return 'no GPS in EXIF; date outside Timeline range';
+    case 'home-work':
+      return 'no GPS in EXIF; Timeline matched to home/work';
+    case 'no-match':
+      return 'no GPS in EXIF; no Timeline visit or nearby point';
+    default:
+      return 'no GPS in EXIF';
+  }
+};
+
+const summarizeTimeline = (photos) => {
+  const unique = (values) => [...new Set(values.filter(Boolean))].join(';');
+  const metas = photos.map((photo) => photo.timeline).filter(Boolean);
+  return {
+    timeline_source: unique(metas.map((meta) => meta.source)),
+    place_id: unique(metas.map((meta) => meta.placeId)),
+    semantic_type: unique(metas.map((meta) => meta.semanticType)),
+  };
+};
 
 /* ── Nominatim ──────────────────────────────────────────────── */
 
@@ -398,7 +705,9 @@ const normaliseWebsite = (raw) => {
 function clusterPhotos(photos) {
   const clusters = [];
 
-  for (const photo of [...photos].sort((a, b) => a.date.localeCompare(b.date))) {
+  for (const photo of [...photos].sort(
+    (a, b) => a.date.localeCompare(b.date) || String(a.timestamp ?? '').localeCompare(String(b.timestamp ?? '')),
+  )) {
     let best = null;
     let bestDistance = Infinity;
 
@@ -448,6 +757,23 @@ async function main() {
 
   if (existsSync(assetCacheFile)) assetCache = await readJson(assetCacheFile, {});
   if (existsSync(geocodeCacheFile)) geocodeCache = await readJson(geocodeCacheFile, {});
+
+  let timeline = null;
+  if (config.timeline) {
+    if (!existsSync(config.timeline)) {
+      throw new Error(`Timeline file not found: ${displayPath(config.timeline)}`);
+    }
+    timeline = await loadTimeline(config.timeline);
+    const from = timeline.minMs != null ? new Date(timeline.minMs).toISOString().slice(0, 10) : '?';
+    const to = timeline.maxMs != null ? new Date(timeline.maxMs).toISOString().slice(0, 10) : '?';
+    log(
+      `Timeline ${displayPath(config.timeline)}: ${compact(timeline.visits.length)} visits, ` +
+        `${compact(timeline.pathPoints.length)} path points, ${compact(timeline.positions.length)} raw positions ` +
+        `(${from} → ${to}).`,
+    );
+  } else {
+    log('Timeline: not configured; no-GPS photos will stay in review.');
+  }
 
   log(`Immich smart search "${config.query}" at ${config.immichUrl} …`);
   let source = 'smart';
@@ -499,18 +825,55 @@ async function main() {
   }
 
   const withGps = [];
+  const timelineMatched = [];
   const withoutGps = [];
+  const timelineStats = { visit: 0, timelinePath: 0, rawPosition: 0, outside: 0, 'home-work': 0, 'no-match': 0 };
   for (const detail of details) {
+    const timestamp = detail.timestamp ?? detail.date;
     if (validGps(detail.lat, detail.lon)) {
-      withGps.push({ ...detail, lat: Number(detail.lat), lon: Number(detail.lon) });
+      const photo = { ...detail, lat: Number(detail.lat), lon: Number(detail.lon), origin: 'gps' };
+      // The GPS location wins for clustering; Timeline metadata just helps
+      // explain GPS photos that end up in review with no venue.
+      if (timeline) {
+        const match = matchTimeline(timeline, timestamp, config.timelineWindowMs);
+        if (match.status === 'matched') photo.timeline = timelineMeta(match);
+      }
+      withGps.push(photo);
+      continue;
+    }
+
+    if (timeline) {
+      const match = matchTimeline(timeline, timestamp, config.timelineWindowMs);
+      if (match.status === 'matched') {
+        timelineStats[match.source] += 1;
+        timelineMatched.push({
+          ...detail,
+          lat: match.lat,
+          lon: match.lon,
+          origin: 'timeline',
+          timeline: timelineMeta(match),
+        });
+        continue;
+      }
+      timelineStats[match.status] += 1;
+      withoutGps.push({ ...detail, origin: 'none', timelineStatus: match.status });
     } else {
-      withoutGps.push(detail);
+      withoutGps.push({ ...detail, origin: 'none', timelineStatus: 'disabled' });
     }
   }
 
-  log(`EXIF: ${compact(withGps.length)} with GPS, ${compact(withoutGps.length)} without.`);
+  const photosWithoutGpsTotal = withoutGps.length + timelineMatched.length;
+  log(`EXIF: ${compact(withGps.length)} with GPS, ${compact(photosWithoutGpsTotal)} without.`);
+  if (timeline) {
+    log(
+      `Timeline matched ${compact(timelineMatched.length)} no-GPS photo${timelineMatched.length === 1 ? '' : 's'} ` +
+        `(${compact(timelineStats.visit)} visit, ${compact(timelineStats.timelinePath)} path point, ` +
+        `${compact(timelineStats.rawPosition)} raw position); ${compact(timelineStats['home-work'])} home/work, ` +
+        `${compact(timelineStats.outside)} outside range, ${compact(timelineStats['no-match'])} no nearby point.`,
+    );
+  }
 
-  const clusters = clusterPhotos(withGps);
+  const clusters = clusterPhotos([...withGps, ...timelineMatched]);
   log(`Clustered into ${compact(clusters.length)} candidate places (radius ${config.radius} m).`);
 
   const review = [];
@@ -522,22 +885,29 @@ async function main() {
       city: '',
       lat: '',
       lon: '',
-      reason: 'no GPS in EXIF',
+      reason: timelineReviewReason(detail.timelineStatus),
     });
   }
 
   const imported = new Map();
   let geocoded = 0;
   let geocodeFailures = 0;
+  let timelinePhotosInVenue = 0;
+  let timelinePhotosInReview = 0;
+  const timelineVenueKeys = new Set();
 
   for (const [index, cluster] of clusters.entries()) {
     const dates = cluster.photos.map((photo) => photo.date).sort();
+    const timelineInfo = summarizeTimeline(cluster.photos);
+    const timelinePhotosInCluster = cluster.photos.filter((photo) => photo.origin === 'timeline').length;
+
     let geocode;
     try {
       geocode = await reverseGeocode(cluster.centroid.lat, cluster.centroid.lon);
       geocoded += 1;
     } catch (error) {
       geocodeFailures += 1;
+      timelinePhotosInReview += timelinePhotosInCluster;
       log(`! cluster ${index + 1} (${cluster.centroid.lat.toFixed(4)}, ${cluster.centroid.lon.toFixed(4)}): ${error.message}`);
       review.push({
         kind: 'geocode-failed',
@@ -546,6 +916,7 @@ async function main() {
         city: '',
         lat: cluster.centroid.lat.toFixed(5),
         lon: cluster.centroid.lon.toFixed(5),
+        ...timelineInfo,
         reason: error.message,
       });
       continue;
@@ -558,6 +929,7 @@ async function main() {
         : venue.nonFood
           ? `not a food venue (${venue.foodType || 'residential'})`
           : 'could not confirm a food venue';
+      timelinePhotosInReview += timelinePhotosInCluster;
       review.push({
         kind: 'no-venue',
         date: dates[dates.length - 1],
@@ -565,6 +937,7 @@ async function main() {
         city: venue.city,
         lat: cluster.centroid.lat.toFixed(5),
         lon: cluster.centroid.lon.toFixed(5),
+        ...timelineInfo,
         reason,
       });
       if (config.verbose) log(`  review: ${venue.name || '(unnamed)'} — ${reason}`);
@@ -572,6 +945,10 @@ async function main() {
     }
 
     const key = dedupeKey(venue.name, venue.city);
+    if (timelinePhotosInCluster > 0) {
+      timelinePhotosInVenue += timelinePhotosInCluster;
+      timelineVenueKeys.add(key);
+    }
     const first = dates[0];
     const last = dates[dates.length - 1];
 
@@ -673,7 +1050,20 @@ async function main() {
 
   const noGpsByDate = new Map();
   for (const item of review.filter((entry) => entry.kind === 'no-gps')) {
-    noGpsByDate.set(item.date, (noGpsByDate.get(item.date) || 0) + 1);
+    const key = `${item.date}\u0000${item.reason}`;
+    const existing = noGpsByDate.get(key);
+    if (existing) existing.photos += 1;
+    else {
+      noGpsByDate.set(key, {
+        kind: 'no-gps',
+        date: item.date,
+        photos: 1,
+        city: '',
+        lat: '',
+        lon: '',
+        reason: item.reason,
+      });
+    }
   }
 
   const output = {
@@ -711,17 +1101,9 @@ async function main() {
     }));
 
   const reviewRows = [
-    ...[...noGpsByDate.entries()]
-      .sort((a, b) => b[0].localeCompare(a[0]))
-      .map(([date, photos]) => ({
-        kind: 'no-gps',
-        date,
-        photos,
-        city: '',
-        lat: '',
-        lon: '',
-        reason: 'no GPS in EXIF',
-      })),
+    ...[...noGpsByDate.values()].sort(
+      (a, b) => b.date.localeCompare(a.date) || a.reason.localeCompare(b.reason),
+    ),
     ...review.filter((entry) => entry.kind !== 'no-gps'),
   ];
 
@@ -734,10 +1116,28 @@ async function main() {
     geocoded,
     failed: geocodeFailures,
     source,
+    timelineEnabled: Boolean(timeline),
+    timelineMatched: timelineMatched.length,
+    timelinePhotosInVenue,
+    timelinePhotosInReview,
+    timelineVenues: timelineVenueKeys.size,
+    timelineHomeWork: timelineStats['home-work'],
+    timelineOutside: timelineStats.outside,
+    timelineNoMatch: timelineStats['no-match'],
   };
 
   if (config.dryRun) {
-    log(`Dry run: would write ${summary.been} been / ${summary.want} want places, ${summary.noGps} no-GPS photos to review.`);
+    log(
+      `Dry run: would write ${summary.been} been / ${summary.want} want places, ` +
+        `${summary.noGps} no-GPS photos left in review, ${summary.noVenue} photos without venue.`,
+    );
+    if (summary.timelineEnabled) {
+      log(
+        `  Timeline: ${summary.timelineMatched} matched, ${summary.timelinePhotosInVenue} joined ` +
+          `${summary.timelineVenues} venue${summary.timelineVenues === 1 ? '' : 's'}, ` +
+          `${summary.timelinePhotosInReview} stay in review.`,
+      );
+    }
     return;
   }
 
@@ -750,15 +1150,23 @@ async function main() {
   await writeCsv(path.join(config.outDir, 'google-maps-want.csv'), ['name', 'address'], wantRows);
   await writeCsv(
     path.join(config.outDir, 'food-review.csv'),
-    ['kind', 'date', 'photos', 'city', 'lat', 'lon', 'reason'],
+    ['kind', 'date', 'photos', 'city', 'lat', 'lon', 'reason', 'timeline_source', 'place_id', 'semantic_type'],
     reviewRows,
   );
 
   log(
     `Wrote ${displayPath(config.out)}: ${summary.been} been, ${summary.want} want, ` +
-      `${summary.review} review row${summary.review === 1 ? '' : 's'} (${summary.noGps} photos without GPS).`,
+      `${summary.review} review row${summary.review === 1 ? '' : 's'} (${summary.noGps} no-GPS photos left in review).`,
   );
-  if (summary.noVenue) log(`  ${summary.noVenue} GPS photos had no confirmable food venue and went to review.`);
+  if (summary.timelineEnabled) {
+    log(
+      `  Timeline: ${summary.timelineMatched} no-GPS photos matched; ${summary.timelinePhotosInVenue} joined ` +
+        `${summary.timelineVenues} venue${summary.timelineVenues === 1 ? '' : 's'}, ${summary.timelinePhotosInReview} ` +
+        `stayed in review; ${summary.timelineHomeWork} home/work, ${summary.timelineOutside} outside range, ` +
+        `${summary.timelineNoMatch} no nearby point.`,
+    );
+  }
+  if (summary.noVenue) log(`  ${summary.noVenue} photos had no confirmable food venue and went to review.`);
   log(`Private exports: ${displayPath(config.outDir)}/{beli-import,google-maps-want,food-review}.csv`);
 }
 
