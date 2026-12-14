@@ -16,6 +16,7 @@ export const GET: APIRoute = async ({ site }) => {
     { path: '/', changefreq: 'monthly', priority: '1.0' },
     { path: '/music/', changefreq: 'monthly', priority: '0.9' },
     { path: '/games/', changefreq: 'monthly', priority: '0.9' },
+    { path: '/food/', changefreq: 'weekly', priority: '0.7' },
     { path: '/lab/', changefreq: 'monthly', priority: '0.8' },
     { path: '/notes/', changefreq: 'weekly', priority: '0.8' },
     { path: '/about/', changefreq: 'yearly', priority: '0.7' },

@@ -19,6 +19,10 @@ pnpm-debug.log*
 .env
 .env.production
 
+# food import working data: exact dates, addresses, review rows, API-key-adjacent
+# caches. Only src/data/food.json is public and committed.
+.food-import/
+
 # macOS-specific files
 .DS_Store
 

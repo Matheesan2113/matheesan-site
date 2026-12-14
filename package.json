@@ -10,6 +10,8 @@
     "build": "astro build",
     "preview": "astro preview",
     "indexnow": "node scripts/indexnow.mjs",
+    "food:import": "node scripts/food-import.mjs",
+    "food:refresh": "bash scripts/food-refresh.sh",
     "deploy": "astro build && gh-pages -d dist -b gh-pages"
   },
   "dependencies": {
