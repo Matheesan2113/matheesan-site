@@ -3,6 +3,7 @@ import '../../styles/global.css';
 import '../../styles/food-editor.css';
 import foodData from '../../data/food.json';
 import foodReviewData from '../../data/food-review.json';
+import foodPlacesData from '../../data/food-places.json';
 ---
 
 <!doctype html>
@@ -29,22 +30,26 @@ import foodReviewData from '../../data/food-review.json';
             <span class="editor-private mono">unlisted · noindex</span>
           </div>
           <p class="editor-deck">
-            The unresolved food photos from Immich are already loaded below — no upload needed. Each card
-            has a food photo, date, photo count and city hint. Fill in the restaurant details to turn a card
-            into a place, then export a public-safe <code>food.json</code> plus your private Beli and Google
-            Maps lists.
+            The unresolved food photos and the classified places from <code>food.json</code> are already
+            loaded below — no upload needed. Switch tabs to review unresolved photos or classified places
+            with their own Immich thumbnails, filter and sort, select cards in bulk to discard garbage, set
+            a city/status/note, and review discards. Export a public-safe <code>food.json</code>, private
+            Beli and Google Maps lists, and a private <code>discard.json</code>.
           </p>
           <div class="editor-privacy">
             <strong class="mono">privacy / local only</strong>
             <p>
-              Food thumbnails and dates come from the public <code>food-review.json</code> (food photos are
-              public on the site). Your addresses, notes and edits stay in this browser's
-              <code>localStorage</code>; nothing is uploaded to a server, and the export files are generated
-              locally as Blobs. Private CSV files, addresses and coordinates stay in the local import folder,
-              never in git.
+              Food thumbnails, dates and place names come from the public <code>food-review.json</code> and
+              <code>food-places.json</code> (food photos are public on the site). Your addresses, notes,
+              edits and discards stay in this browser's <code>localStorage</code>; nothing is uploaded to a
+              server, and the export files are generated locally as Blobs. The public JSON files never
+              contain addresses, coordinates, <code>placeId</code>s or raw asset IDs. Private CSV files,
+              addresses, coordinates and <code>discard.json</code> stay in the local import folder, never in
+              git.
             </p>
           </div>
           <div id="editor-stats" class="editor-stats" aria-live="polite"></div>
+          <div id="editor-progress" class="editor-progress"></div>
           <p id="editor-status" class="editor-status" role="status" aria-live="polite"></p>
         </header>
 
@@ -58,46 +63,222 @@ import foodReviewData from '../../data/food-review.json';
               <button type="button" class="btn-primary" id="export-food">download food.json</button>
               <button type="button" class="btn-ghost" id="export-beli">download beli-import.csv</button>
               <button type="button" class="btn-ghost" id="export-want">download google-maps-want.csv</button>
+              <button type="button" class="btn-ghost" id="export-discard">download discard.json</button>
+              <label class="btn-ghost file-button" for="discard-file-input">import discard.json</label>
+              <input id="discard-file-input" class="sr-only" type="file" accept=".json,application/json" />
             </div>
           </div>
           <p class="editor-warning mono">
-            <strong>Private:</strong> <code>beli-import.csv</code> and <code>google-maps-want.csv</code>
-            can contain addresses and visit dates — keep them offline. <code>food.json</code> is
-            public-safe: month precision only, no addresses or coordinates.
+            <strong>Private:</strong> <code>beli-import.csv</code>, <code>google-maps-want.csv</code> and
+            <code>discard.json</code> can contain addresses, visit dates and asset/row identifiers — keep
+            them offline and out of git. <code>food.json</code> is public-safe: month precision only, no
+            addresses, coordinates or asset IDs.
           </p>
         </section>
 
         <section class="editor-panel" id="review-panel" aria-labelledby="review-title">
           <div class="panel-head">
             <div>
-              <p class="section-label">01 / unresolved</p>
-              <h2 id="review-title">Unresolved photos</h2>
+              <p class="section-label">01 / review</p>
+              <h2 id="review-title">Review workbench</h2>
             </div>
             <div class="panel-actions">
               <button type="button" class="btn-ghost" id="restore-preloaded">restore preloaded</button>
+              <button type="button" class="btn-ghost" id="merge-duplicates">merge duplicates</button>
+              <button type="button" class="btn-ghost" id="reset-site">reset to site data</button>
             </div>
           </div>
-          <p class="panel-help">
-            Click <strong>add place</strong> on a card to load its date, photo count and city hint into the
-            form below. Save the restaurant details and the card leaves this list and joins your places.
-            Resolved items are remembered in this browser.
-          </p>
-          <p id="review-file-info" class="mono panel-info" aria-live="polite"></p>
-          <div id="review-list" class="review-grid"></div>
 
-          <details class="editor-advanced">
-            <summary>Advanced: load a private review CSV instead</summary>
-            <p class="panel-help">
-              Optional. If you have the importer's private <code>food-review.csv</code> (with reasons and
-              Timeline metadata), you can load it here to replace the preloaded public list. Everything is
-              still parsed locally; nothing is uploaded.
-            </p>
-            <div class="panel-actions">
-              <label class="btn-ghost file-button" for="review-file-input">choose review CSV</label>
-              <input id="review-file-input" class="sr-only" type="file" accept=".csv,text/csv" />
-              <button type="button" class="btn-ghost" id="clear-review">restore preloaded list</button>
+          <div class="editor-tabs" role="tablist" aria-label="Editor views">
+            <button
+              type="button"
+              class="editor-tab is-active"
+              role="tab"
+              id="tab-unresolved"
+              data-tab="unresolved"
+              aria-controls="unresolved-view"
+              aria-selected="true"
+            >
+              unresolved <span class="tab-count" id="tab-count-unresolved">0</span>
+            </button>
+            <button
+              type="button"
+              class="editor-tab"
+              role="tab"
+              id="tab-classified"
+              data-tab="classified"
+              aria-controls="places-panel"
+              aria-selected="false"
+            >
+              classified <span class="tab-count" id="tab-count-classified">0</span>
+            </button>
+            <button
+              type="button"
+              class="editor-tab"
+              role="tab"
+              id="tab-discarded"
+              data-tab="discarded"
+              aria-controls="discarded-view"
+              aria-selected="false"
+            >
+              discarded <span class="tab-count" id="tab-count-discarded">0</span>
+            </button>
+          </div>
+
+          <div class="filter-bar" id="filter-bar" aria-label="Filter and sort">
+            <label class="filter-field filter-search">
+              <span>search</span>
+              <input id="filter-search" type="search" placeholder="name, city, note, date…" autocomplete="off" />
+            </label>
+            <label class="filter-field">
+              <span>view / kind</span>
+              <select id="filter-kind">
+                <option value="all">all kinds</option>
+                <option value="no-gps">unresolved · no GPS</option>
+                <option value="no-venue">unresolved · no venue</option>
+                <option value="classified">classified</option>
+              </select>
+            </label>
+            <label class="filter-field">
+              <span>city</span>
+              <select id="filter-city">
+                <option value="all">all cities</option>
+                <option value="__none__">(no city)</option>
+              </select>
+            </label>
+            <label class="filter-field">
+              <span>source</span>
+              <select id="filter-source">
+                <option value="all">all sources</option>
+                <option value="immich">immich</option>
+                <option value="timeline">timeline</option>
+                <option value="places">places</option>
+                <option value="osm">osm</option>
+                <option value="manual">manual</option>
+              </select>
+            </label>
+            <label class="filter-field">
+              <span>status</span>
+              <select id="filter-status">
+                <option value="all">all statuses</option>
+                <option value="been">been</option>
+                <option value="want">want</option>
+              </select>
+            </label>
+            <label class="filter-field">
+              <span>from</span>
+              <input id="filter-date-from" type="date" />
+            </label>
+            <label class="filter-field">
+              <span>to</span>
+              <input id="filter-date-to" type="date" />
+            </label>
+            <label class="filter-field">
+              <span>sort</span>
+              <select id="filter-sort">
+                <option value="date-desc">date (newest)</option>
+                <option value="date-asc">date (oldest)</option>
+                <option value="name-asc">name (A–Z)</option>
+                <option value="name-desc">name (Z–A)</option>
+                <option value="photos-desc">photos (most)</option>
+                <option value="photos-asc">photos (fewest)</option>
+              </select>
+            </label>
+            <button type="button" class="btn-ghost btn-small" id="filter-reset">reset filters</button>
+          </div>
+
+          <div class="selection-bar" id="selection-bar" aria-label="Selection and bulk actions">
+            <div class="selection-top">
+              <button type="button" class="btn-ghost btn-small" id="select-all-shown">select all shown (0)</button>
+              <button type="button" class="btn-ghost btn-small" id="clear-selection">clear selection</button>
+              <span id="selection-count" class="mono selection-count" aria-live="polite">0 selected</span>
             </div>
-          </details>
+            <div class="bulk-actions bulk-main" id="bulk-main">
+              <button type="button" class="btn-ghost btn-small danger" id="bulk-discard">discard (garbage)</button>
+              <button type="button" class="btn-ghost btn-small danger" id="bulk-delete">delete</button>
+              <label class="bulk-field">
+                <span>city</span>
+                <input id="bulk-city" list="city-options" placeholder="set city" autocomplete="off" />
+              </label>
+              <datalist id="city-options"></datalist>
+              <button type="button" class="btn-ghost btn-small" id="bulk-apply-city">set city</button>
+              <label class="bulk-field">
+                <span>status</span>
+                <select id="bulk-status">
+                  <option value="been">been</option>
+                  <option value="want">want</option>
+                </select>
+              </label>
+              <button type="button" class="btn-ghost btn-small" id="bulk-apply-status">set status</button>
+              <label class="bulk-field">
+                <span>note</span>
+                <input id="bulk-note" placeholder="add note" autocomplete="off" />
+              </label>
+              <button type="button" class="btn-ghost btn-small" id="bulk-apply-note">add note</button>
+            </div>
+            <div class="bulk-actions bulk-discarded" id="bulk-discarded" hidden>
+              <button type="button" class="btn-ghost btn-small" id="bulk-restore">un-discard selected</button>
+            </div>
+          </div>
+
+          <div id="unresolved-view" class="editor-view" data-view="unresolved" role="tabpanel" aria-labelledby="tab-unresolved">
+            <p class="panel-help">
+              Click <strong>add place</strong> on a card to load its date, photo count and city hint into the
+              form below. Save the restaurant details and the card leaves this list and joins your places.
+              Click a thumbnail to preview it, or use the card checkbox / shift-click for range selection.
+              Quick keys: <kbd>X</kbd> discard, <kbd>Enter</kbd> edit/add. Discards stay gone in the
+              <strong>Discarded</strong> tab and export with <code>discard.json</code>.
+            </p>
+            <p id="review-file-info" class="mono panel-info" aria-live="polite"></p>
+            <div id="review-list" class="review-grid"></div>
+
+            <details class="editor-advanced">
+              <summary>Advanced: load a private review CSV instead</summary>
+              <p class="panel-help">
+                Optional. If you have the importer's private <code>food-review.csv</code> (with reasons and
+                Timeline metadata), you can load it here to replace the preloaded public list. Everything is
+                still parsed locally; nothing is uploaded.
+              </p>
+              <div class="panel-actions">
+                <label class="btn-ghost file-button" for="review-file-input">choose review CSV</label>
+                <input id="review-file-input" class="sr-only" type="file" accept=".csv,text/csv" />
+                <button type="button" class="btn-ghost" id="clear-review">restore preloaded list</button>
+              </div>
+            </details>
+          </div>
+
+          <div
+            id="places-panel"
+            class="editor-view"
+            data-view="classified"
+            role="tabpanel"
+            aria-labelledby="tab-classified"
+            hidden
+          >
+            <p class="panel-help">
+              Resolved places from <code>food.json</code> with up to four Immich thumbnails each. Click a
+              photo to open the lightbox; use the small <strong>×</strong> on a photo to mark just that
+              photo as garbage, or discard the whole place. Removed/discarded places are excluded from the
+              <code>food.json</code>, Beli and Google Maps exports.
+            </p>
+            <div id="places-list" class="review-grid places-list"></div>
+          </div>
+
+          <div
+            id="discarded-view"
+            class="editor-view"
+            data-view="discarded"
+            role="tabpanel"
+            aria-labelledby="tab-discarded"
+            hidden
+          >
+            <p class="panel-help">
+              Discarded rows/places and individual photos marked as garbage. Restore anything here to bring
+              it back into the unresolved or classified view; discard entries persist in this browser and
+              export in the private <code>discard.json</code>.
+            </p>
+            <div id="discarded-list" class="review-grid"></div>
+          </div>
         </section>
 
         <section class="editor-panel" id="place-form-panel" aria-labelledby="form-title">
@@ -161,29 +342,24 @@ import foodReviewData from '../../data/food-review.json';
             </div>
           </form>
         </section>
+      </div>
 
-        <section class="editor-panel" id="places-panel" aria-labelledby="places-title">
-          <div class="panel-head">
-            <div>
-              <p class="section-label">03 / list</p>
-              <h2 id="places-title">Been / Want</h2>
-            </div>
-            <div class="panel-actions">
-              <button type="button" class="btn-ghost" id="merge-duplicates">merge duplicates</button>
-              <button type="button" class="btn-ghost" id="reset-site">reset to site data</button>
-            </div>
-          </div>
-          <p class="panel-help">
-            Editor rows are saved with <code>source: "manual"</code> and <code>sample: false</code>.
-            The daily importer preserves manual rows for both <code>want</code> and <code>been</code>,
-            deduped by normalised name + city, while imported rows keep updating first/last visit.
-          </p>
-          <div id="places-list" class="places-list"></div>
-        </section>
+      <div id="lightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="Photo preview">
+        <div class="lightbox-backdrop" data-action-close="lightbox"></div>
+        <div class="lightbox-panel" role="document">
+          <button type="button" class="lightbox-close" id="lightbox-close" aria-label="Close preview">×</button>
+          <button type="button" class="lightbox-nav lightbox-prev" id="lightbox-prev" aria-label="Previous photo">‹</button>
+          <figure class="lightbox-figure">
+            <img id="lightbox-img" src="" alt="" />
+            <figcaption id="lightbox-caption" class="mono"></figcaption>
+          </figure>
+          <button type="button" class="lightbox-nav lightbox-next" id="lightbox-next" aria-label="Next photo">›</button>
+        </div>
       </div>
 
       <script type="application/json" id="site-food-data" set:html={JSON.stringify(foodData).replace(/</g, '\\u003c')}></script>
       <script type="application/json" id="site-food-review-data" set:html={JSON.stringify(foodReviewData).replace(/</g, '\\u003c')}></script>
+      <script type="application/json" id="site-food-places-data" set:html={JSON.stringify(foodPlacesData).replace(/</g, '\\u003c')}></script>
       <script>
         import { initFoodEditor } from '../../scripts/food-editor.mjs';
 
@@ -200,6 +376,7 @@ import foodReviewData from '../../data/food-review.json';
         initFoodEditor(
           readEmbedded('site-food-data', { places: [] }),
           readEmbedded('site-food-review-data', []),
+          readEmbedded('site-food-places-data', []),
         );
       </script>
     </main>

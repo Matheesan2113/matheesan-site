@@ -2,8 +2,8 @@
  * food-editor.mjs — local-only browser editor for the public food list.
  *
  * Everything here runs client-side: base data comes from the public
- * `src/data/food.json` embedded in the page, the preloaded unresolved items come
- * from `src/data/food-review.json`, edits live in localStorage, and exports are
+ * `src/data/food.json`, `src/data/food-review.json` and `src/data/food-places.json`
+ * embedded in the page, edits/discards live in localStorage, and exports are
  * generated as Blobs. There are no uploads, analytics, backend calls or
  * third-party requests.
  */
@@ -125,10 +125,87 @@ const hashText = (text) => {
 
 const publicKind = (kind) => (kind === 'no-venue' || kind === 'geocode-failed' ? 'no-venue' : 'no-gps');
 
-const normaliseThumbs = (thumbs) =>
+const normaliseReviewThumbs = (thumbs) =>
   (Array.isArray(thumbs) ? thumbs : [])
     .map((entry) => String(entry ?? '').trim())
     .filter((entry) => /^\/food-review\/[A-Za-z0-9._-]+$/.test(entry));
+
+const normalisePlaceThumbs = (thumbs) =>
+  (Array.isArray(thumbs) ? thumbs : [])
+    .map((entry) => String(entry ?? '').trim())
+    .filter((entry) => /^\/food-places\/[A-Za-z0-9._-]+$/.test(entry))
+    .slice(0, 4);
+
+/** Public place-feed entries only ever expose id/name/city/status/source/thumbs. */
+export function normalizePlaceFeed(raw) {
+  const used = new Set();
+  return (Array.isArray(raw) ? raw : [])
+    .map((entry, index) => {
+      const id = String(entry?.id ?? '').trim() || `place-${index + 1}`;
+      return {
+        id,
+        name: String(entry?.name ?? '').trim(),
+        city: String(entry?.city ?? '').trim(),
+        status: STATUSES.has(entry?.status) ? entry.status : 'been',
+        source: String(entry?.source || 'manual').trim() || 'manual',
+        thumbs: normalisePlaceThumbs(entry?.thumbs),
+      };
+    })
+    .filter((entry) => {
+      if (!entry.id || used.has(entry.id)) return false;
+      used.add(entry.id);
+      return true;
+    });
+}
+
+/**
+ * The public thumbnail filename ends in a short hash of the asset id (never the
+ * asset id itself). The editor exports that token in discard.json assetIds, and
+ * the importer computes the same token from each candidate asset.
+ */
+export const photoKeyFromThumb = (src) => {
+  const match = /-([a-f0-9]{12})\.jpg$/.exec(String(src ?? ''));
+  return match ? match[1] : null;
+};
+
+export function normalizeDiscard(raw) {
+  const asList = (list) => (list instanceof Set ? [...list] : Array.isArray(list) ? list : []);
+  const unique = (list) => [
+    ...new Set(
+      asList(list)
+        .map((entry) => String(entry ?? '').trim())
+        .filter(Boolean),
+    ),
+  ];
+  return {
+    assetIds: unique(raw?.assetIds),
+    rows: unique(raw?.rows),
+  };
+}
+
+export function parseDiscardJson(text) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(text ?? ''));
+  } catch {
+    throw new Error('That discard file is not valid JSON.');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Discard file must be a JSON object with assetIds and rows arrays.');
+  }
+  if (!Array.isArray(parsed.assetIds) && !Array.isArray(parsed.rows)) {
+    throw new Error('Discard file needs assetIds and/or rows arrays.');
+  }
+  return normalizeDiscard(parsed);
+}
+
+export const buildDiscardJson = (discard) => {
+  const normalized = normalizeDiscard(discard);
+  return {
+    assetIds: [...normalized.assetIds].sort(),
+    rows: [...normalized.rows].sort(),
+  };
+};
 
 export const normalizeReviewRow = (raw, fallbackId = 'review') => {
   const kind = publicKind(String(raw?.kind ?? 'no-gps'));
@@ -143,7 +220,8 @@ export const normalizeReviewRow = (raw, fallbackId = 'review') => {
     photos,
     city,
     reason,
-    thumbs: normaliseThumbs(raw?.thumbs),
+    source: String(raw?.source || 'immich').trim() || 'immich',
+    thumbs: normaliseReviewThumbs(raw?.thumbs),
     convertedPlaceId: raw?.convertedPlaceId ? String(raw.convertedPlaceId) : null,
   };
   return row;
@@ -247,6 +325,7 @@ export function parseReviewCsv(text) {
       photos: normalisePhotoCount(value(gridRow, 'photos')),
       city,
       reason,
+      source: 'immich',
       thumbs: [],
       convertedPlaceId: null,
     });
@@ -392,11 +471,108 @@ export function buildWantCsv(places) {
   return [header.join(','), ...rows.map((row) => header.map((key) => csvCell(row[key])).join(','))].join('\n') + '\n';
 }
 
-export function initFoodEditor(baseData, baseReviewData = []) {
+/* ── Filtering + sorting (pure, shared by both tabs) ────────── */
+
+export const withinDateRange = (value, from, to) => {
+  if (!from && !to) return true;
+  if (!value) return false;
+  const text = String(value);
+  const monthValue = text.slice(0, 7);
+  if (from && monthValue < String(from).slice(0, 7)) return false;
+  if (to && monthValue > String(to).slice(0, 7)) return false;
+  // Rows carry exact days while places only carry YYYY-MM: apply day bounds when
+  // both sides have a day, and fall back to the month comparison otherwise.
+  if (from && String(from).length >= 10 && text.length >= 10 && text.slice(0, 10) < String(from).slice(0, 10)) {
+    return false;
+  }
+  if (to && String(to).length >= 10 && text.length >= 10 && text.slice(0, 10) > String(to).slice(0, 10)) {
+    return false;
+  }
+  return true;
+};
+
+const matchesCityFilter = (city, filterCity) => {
+  if (!filterCity || filterCity === 'all') return true;
+  if (filterCity === '__none__') return !String(city ?? '').trim();
+  return String(city ?? '').trim() === filterCity;
+};
+
+const matchesSourceFilter = (source, filterSource) => {
+  if (!filterSource || filterSource === 'all') return true;
+  return String(source || 'manual') === filterSource;
+};
+
+const containsSearch = (haystack, needle) => {
+  const query = String(needle ?? '').trim().toLowerCase();
+  if (!query) return true;
+  return String(haystack ?? '').toLowerCase().includes(query);
+};
+
+export function sortItems(items, sort) {
+  const list = [...(Array.isArray(items) ? items : [])];
+  const dateOf = (item) => String(item.date ?? '');
+  const nameOf = (item) => String(item.name ?? '');
+  const photosOf = (item) => Number(item.photos) || 0;
+  const byDateDesc = (a, b) => dateOf(b).localeCompare(dateOf(a)) || nameOf(a).localeCompare(nameOf(b)) || String(a.id).localeCompare(String(b.id));
+  const byDateAsc = (a, b) => dateOf(a).localeCompare(dateOf(b)) || nameOf(a).localeCompare(nameOf(b)) || String(a.id).localeCompare(String(b.id));
+  const byName = (dir) => (a, b) =>
+    dir * nameOf(a).localeCompare(nameOf(b), undefined, { sensitivity: 'base' }) ||
+    dateOf(b).localeCompare(dateOf(a)) ||
+    String(a.id).localeCompare(String(b.id));
+  const byPhotos = (dir) => (a, b) => dir * (photosOf(a) - photosOf(b)) || byDateDesc(a, b);
+  switch (sort) {
+    case 'date-asc':
+      return list.sort(byDateAsc);
+    case 'name-asc':
+      return list.sort(byName(1));
+    case 'name-desc':
+      return list.sort(byName(-1));
+    case 'photos-desc':
+      return list.sort(byPhotos(-1));
+    case 'photos-asc':
+      return list.sort(byPhotos(1));
+    case 'date-desc':
+    default:
+      return list.sort(byDateDesc);
+  }
+}
+
+export function filterReviewItems(rows, filters) {
+  const f = filters || {};
+  return (Array.isArray(rows) ? rows : []).filter((row) => {
+    if (f.kind && f.kind !== 'all' && f.kind !== row.kind) return false;
+    if (!matchesCityFilter(row.city, f.city)) return false;
+    if (!matchesSourceFilter(row.source || 'immich', f.source)) return false;
+    if (!withinDateRange(row.date, f.dateFrom, f.dateTo)) return false;
+    return containsSearch(
+      [row.city, row.date, row.kind === 'no-venue' ? 'no venue' : 'no gps', row.source || 'immich', row.reason, row.id].join(' '),
+      f.search,
+    );
+  });
+}
+
+export function filterPlaceItems(places, filters) {
+  const f = filters || {};
+  return (Array.isArray(places) ? places : []).filter((place) => {
+    if (f.kind && f.kind !== 'all' && f.kind !== 'classified') return false;
+    if (!matchesCityFilter(place.city, f.city)) return false;
+    if (!matchesSourceFilter(place.source, f.source)) return false;
+    if (f.status && f.status !== 'all' && place.status !== f.status) return false;
+    if (!withinDateRange(place.lastVisit || place.firstVisit, f.dateFrom, f.dateTo)) return false;
+    return containsSearch(
+      [place.name, place.city, place.area, place.cuisine, place.note, place.source, place.status, place.lastVisit, place.firstVisit].join(' '),
+      f.search,
+    );
+  });
+}
+
+export function initFoodEditor(baseData, baseReviewData = [], basePlacesData = []) {
   const $ = (id) => document.getElementById(id);
   const basePlaces = normalizePlaces(baseData?.places ?? []);
   const rawBaseReview = Array.isArray(baseReviewData) ? baseReviewData : (baseReviewData?.rows ?? []);
   const baseReviewRows = normalizeReviewRows(rawBaseReview);
+  const placeFeed = normalizePlaceFeed(Array.isArray(basePlacesData) ? basePlacesData : (basePlacesData?.places ?? []));
+  const placeThumbsById = new Map(placeFeed.map((entry) => [entry.id, entry.thumbs]));
   const state = {
     places: [],
     reviewRows: [],
@@ -405,7 +581,25 @@ export function initFoodEditor(baseData, baseReviewData = []) {
     generatedFrom: baseData?.generatedFrom || 'immich',
     editingId: null,
     draftReviewRowId: null,
+    tab: 'unresolved',
+    selected: new Set(),
+    lastSelectedKey: null,
+    discard: { assetIds: new Set(), rows: new Set() },
+    filters: {
+      search: '',
+      kind: 'all',
+      city: 'all',
+      source: 'all',
+      status: 'all',
+      dateFrom: '',
+      dateTo: '',
+      sort: 'date-desc',
+    },
+    lightbox: null,
   };
+
+  const reviewKey = (id) => `review:${id}`;
+  const placeKey = (id) => `place:${id}`;
 
   const setStatus = (message, isError = false) => {
     const node = $('editor-status');
@@ -426,12 +620,16 @@ export function initFoodEditor(baseData, baseReviewData = []) {
       localStorage.setItem(
         STORAGE_KEY,
         JSON.stringify({
-          version: 2,
+          version: 3,
           places: state.places,
           reviewRows: state.reviewRows,
           reviewFileName: state.reviewFileName,
           reviewSource: state.reviewSource,
           generatedFrom: state.generatedFrom,
+          discard: {
+            assetIds: [...state.discard.assetIds],
+            rows: [...state.discard.rows],
+          },
           savedAt: new Date().toISOString(),
         }),
       );
@@ -464,7 +662,7 @@ export function initFoodEditor(baseData, baseReviewData = []) {
         const merged = [];
         for (const row of savedReview) {
           const base = baseById.get(row.id);
-          merged.push(base ? { ...base, convertedPlaceId: row.convertedPlaceId } : row);
+          merged.push(base ? { ...base, convertedPlaceId: row.convertedPlaceId, source: row.source || base.source } : row);
           seen.add(row.id);
         }
         for (const base of baseReviewRows) {
@@ -473,6 +671,11 @@ export function initFoodEditor(baseData, baseReviewData = []) {
         state.reviewRows = merged;
         state.reviewFileName = '';
       }
+      const savedDiscard = normalizeDiscard(saved.discard);
+      state.discard = {
+        assetIds: new Set(savedDiscard.assetIds),
+        rows: new Set(savedDiscard.rows),
+      };
     } else {
       state.places = normalizePlaces(basePlaces);
       state.reviewRows = baseReviewRows.map((row) => ({ ...row }));
@@ -494,26 +697,125 @@ export function initFoodEditor(baseData, baseReviewData = []) {
     if (row) row.convertedPlaceId = placeId;
   };
 
+  const isDiscardedRow = (id) => state.discard.rows.has(String(id));
+  const isPhotoDiscarded = (src) => {
+    const key = photoKeyFromThumb(src);
+    return Boolean(key && state.discard.assetIds.has(key));
+  };
+  const discardCount = () => state.discard.rows.size + state.discard.assetIds.size;
+
+  const placeThumbs = (place) => placeThumbsById.get(place.id) || [];
+  const activeThumbs = (place) => placeThumbs(place).filter((src) => !isPhotoDiscarded(src));
+  const discardedThumbs = (place) => placeThumbs(place).filter(isPhotoDiscarded);
+
   const unresolvedRows = () => {
     const placeIds = new Set(state.places.map((place) => place.id));
-    return state.reviewRows.filter((row) => !(row.convertedPlaceId && placeIds.has(row.convertedPlaceId)));
+    return state.reviewRows.filter(
+      (row) => !(row.convertedPlaceId && placeIds.has(row.convertedPlaceId)) && !isDiscardedRow(row.id),
+    );
   };
 
-  const renderStats = () => {
-    const node = $('editor-stats');
-    if (!node) return;
-    const been = state.places.filter((place) => place.status === 'been').length;
-    const want = state.places.filter((place) => place.status === 'want').length;
-    const manual = state.places.filter((place) => place.source !== 'immich').length;
-    const unresolved = unresolvedRows().length;
-    const resolved = state.reviewRows.length - unresolved;
-    node.innerHTML = `
-      <span class="stat"><strong>${been}</strong> been</span>
-      <span class="stat"><strong>${want}</strong> want</span>
-      <span class="stat"><strong>${manual}</strong> manual</span>
-      <span class="stat"><strong>${unresolved}</strong> unresolved</span>
-      <span class="stat"><strong>${resolved}</strong> resolved</span>
-    `;
+  const activePlaces = () => state.places.filter((place) => !isDiscardedRow(place.id));
+  const discardedReviewRows = () => state.reviewRows.filter((row) => isDiscardedRow(row.id));
+
+  const filteredReviewRows = () =>
+    sortItems(
+      filterReviewItems(unresolvedRows(), state.filters).map((row) => ({
+        ...row,
+        date: row.date,
+        name: row.city || row.reason || row.id,
+        photos: row.photos,
+      })),
+      state.filters.sort,
+    );
+
+  const filteredPlaces = () =>
+    sortItems(
+      filterPlaceItems(activePlaces(), state.filters).map((place) => ({
+        ...place,
+        date: place.lastVisit || place.firstVisit || '',
+        name: place.name,
+        photos: activeThumbs(place).length,
+      })),
+      state.filters.sort,
+    );
+
+  const sortDiscardedItems = (items) => {
+    const adapted = items.map((item) => {
+      if (item.type === 'row') {
+        return { ...item, date: item.row.date, name: item.row.city || item.row.reason || item.row.id, photos: item.row.photos };
+      }
+      if (item.type === 'place') {
+        return {
+          ...item,
+          date: item.place.lastVisit || item.place.firstVisit || '',
+          name: item.place.name,
+          photos: item.discardedThumbs.length || activeThumbs(item.place).length,
+        };
+      }
+      return { ...item, date: '', name: '', photos: 0 };
+    });
+    return sortItems(adapted, state.filters.sort);
+  };
+
+  const matchDiscardedRow = (row) => {
+    const f = state.filters;
+    if (f.kind && f.kind !== 'all' && f.kind !== row.kind) return false;
+    if (!matchesCityFilter(row.city, f.city)) return false;
+    if (!matchesSourceFilter(row.source || 'immich', f.source)) return false;
+    if (!withinDateRange(row.date, f.dateFrom, f.dateTo)) return false;
+    return containsSearch([row.city, row.date, row.kind === 'no-venue' ? 'no venue' : 'no gps', row.reason, row.id].join(' '), f.search);
+  };
+
+  const matchDiscardedPlace = (place, discardedPhotoList) => {
+    const f = state.filters;
+    if (f.kind && f.kind !== 'all' && f.kind !== 'classified') return false;
+    if (!matchesCityFilter(place.city, f.city)) return false;
+    if (!matchesSourceFilter(place.source, f.source)) return false;
+    if (f.status && f.status !== 'all' && place.status !== f.status) return false;
+    if (!withinDateRange(place.lastVisit || place.firstVisit, f.dateFrom, f.dateTo)) return false;
+    return (
+      containsSearch(
+        [place.name, place.city, place.area, place.cuisine, place.note, place.source, place.status].join(' '),
+        f.search,
+      ) || (discardedPhotoList.length > 0 && containsSearch(place.name, f.search))
+    );
+  };
+
+  const discardedItems = () => {
+    const items = [];
+    for (const row of discardedReviewRows()) {
+      if (matchDiscardedRow(row)) items.push({ type: 'row', id: row.id, key: reviewKey(row.id), row });
+    }
+    for (const place of state.places) {
+      const rowDiscarded = isDiscardedRow(place.id);
+      const thumbs = discardedThumbs(place);
+      if (!rowDiscarded && !thumbs.length) continue;
+      if (!matchDiscardedPlace(place, thumbs)) continue;
+      items.push({ type: 'place', id: place.id, key: placeKey(place.id), place, rowDiscarded, discardedThumbs: thumbs });
+    }
+    return sortDiscardedItems(items);
+  };
+
+  const knownPhotoKeys = () => {
+    const keys = new Set();
+    for (const place of state.places) {
+      for (const src of placeThumbs(place)) {
+        const key = photoKeyFromThumb(src);
+        if (key) keys.add(key);
+      }
+    }
+    return keys;
+  };
+
+  const unknownDiscards = () => {
+    const knownRows = new Set(state.reviewRows.map((row) => row.id));
+    for (const place of state.places) knownRows.add(place.id);
+    const keys = knownPhotoKeys();
+    return {
+      assetIds: [...state.discard.assetIds].filter((id) => !keys.has(id)).sort(),
+      rows: [...state.discard.rows].filter((id) => !knownRows.has(id)).sort(),
+    };
   };
 
   const visitLabel = (place) => {
@@ -523,98 +825,449 @@ export function initFoodEditor(baseData, baseReviewData = []) {
     return `${place.firstVisit} – ${place.lastVisit}`;
   };
 
-  const renderPlaces = () => {
-    const node = $('places-list');
-    if (!node) return;
-    if (!state.places.length) {
-      node.innerHTML =
-        '<p class="editor-empty">No places yet. Use a card above to add one, or click <strong>reset to new place</strong> to add a place manually.</p>';
-      return;
+  const renderStats = () => {
+    const node = $('editor-stats');
+    const active = activePlaces();
+    const filled = active.length;
+    const unresolved = unresolvedRows().length;
+    const discarded = discardCount();
+    const been = active.filter((place) => place.status === 'been').length;
+    const want = active.filter((place) => place.status === 'want').length;
+    if (node) {
+      node.innerHTML = `
+        <span class="stat" data-stat="unresolved"><strong>${unresolved}</strong> unresolved</span>
+        <span class="stat" data-stat="filled"><strong>${filled}</strong> filled</span>
+        <span class="stat" data-stat="discarded"><strong>${discarded}</strong> discarded</span>
+        <span class="stat" data-stat="been"><strong>${been}</strong> been</span>
+        <span class="stat" data-stat="want"><strong>${want}</strong> want</span>
+      `;
     }
-    const sorted = [...state.places].sort(sortPlacesForExport);
-    node.innerHTML = sorted
-      .map((place) => {
-        const meta = [place.area, place.city].filter(Boolean).join(' · ');
-        const visits = visitLabel(place);
-        return `
-          <article class="place-card" data-place-id="${escapeHtml(place.id)}">
-            <div class="place-card-top">
-              <span class="badge badge-${escapeHtml(place.status)}">${escapeHtml(place.status)}</span>
-              <span class="badge badge-source">${escapeHtml(place.source || 'manual')}</span>
-            </div>
-            <h3>${escapeHtml(place.name || '(unnamed)')}</h3>
-            ${meta ? `<p class="place-meta mono">${escapeHtml(meta)}</p>` : ''}
-            ${place.cuisine ? `<p class="place-detail">${escapeHtml(place.cuisine)}</p>` : ''}
-            ${visits ? `<p class="place-when mono">${escapeHtml(visits)}</p>` : ''}
-            ${place.note ? `<p class="place-note">${escapeHtml(place.note)}</p>` : ''}
-            <div class="place-actions">
-              <button type="button" class="btn-ghost btn-small" data-action="edit" data-id="${escapeHtml(place.id)}">edit</button>
-              <button type="button" class="btn-ghost btn-small danger" data-action="delete" data-id="${escapeHtml(place.id)}">delete</button>
-            </div>
-          </article>`;
+    const progress = $('editor-progress');
+    if (progress) {
+      const total = filled + unresolved;
+      const percent = total ? Math.round((filled / total) * 100) : 0;
+      progress.innerHTML = `
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${filled}" aria-label="${filled} of ${total} items filled">
+          <span class="progress-fill" style="width: ${percent}%"></span>
+        </div>
+        <p class="progress-label mono">${filled} filled / ${total} total · ${unresolved} unresolved · ${discarded} discarded</p>
+      `;
+    }
+  };
+
+  const renderTabs = () => {
+    const counts = {
+      unresolved: unresolvedRows().length,
+      classified: activePlaces().length,
+      discarded: discardCount(),
+    };
+    for (const tab of ['unresolved', 'classified', 'discarded']) {
+      const button = $(`tab-${tab}`);
+      const count = $(`tab-count-${tab}`);
+      if (count) count.textContent = String(counts[tab]);
+      if (button) {
+        const active = state.tab === tab;
+        button.classList.toggle('is-active', active);
+        button.setAttribute('aria-selected', active ? 'true' : 'false');
+      }
+    }
+    const views = [
+      ['unresolved', $('unresolved-view')],
+      ['classified', $('places-panel')],
+      ['discarded', $('discarded-view')],
+    ];
+    for (const [name, node] of views) {
+      if (node) node.hidden = state.tab !== name;
+    }
+  };
+
+  const renderCityOptions = () => {
+    const cities = new Set();
+    for (const row of state.reviewRows) {
+      if (row.city) cities.add(String(row.city).trim());
+    }
+    for (const place of state.places) {
+      if (place.city) cities.add(String(place.city).trim());
+    }
+    const sorted = [...cities].filter(Boolean).sort((a, b) => a.localeCompare(b));
+    const select = $('filter-city');
+    if (select) {
+      const current = state.filters.city || 'all';
+      const options = [
+        '<option value="all">all cities</option>',
+        '<option value="__none__">(no city)</option>',
+        ...sorted.map((city) => `<option value="${escapeHtml(city)}">${escapeHtml(city)}</option>`),
+      ];
+      if (current !== 'all' && current !== '__none__' && !sorted.includes(current)) {
+        options.push(`<option value="${escapeHtml(current)}">${escapeHtml(current)}</option>`);
+      }
+      select.innerHTML = options.join('');
+      select.value = current === 'all' || current === '__none__' || sorted.includes(current) ? current : 'all';
+      if (select.value !== current) state.filters.city = select.value;
+    }
+    const datalist = $('city-options');
+    if (datalist) {
+      datalist.innerHTML = sorted.map((city) => `<option value="${escapeHtml(city)}"></option>`).join('');
+    }
+  };
+
+  const checkboxHtml = (key, label) => {
+    const selected = state.selected.has(key);
+    return `<label class="card-select"><input type="checkbox" data-select-key="${escapeHtml(key)}" ${selected ? 'checked' : ''} /><span class="sr-only">${escapeHtml(label)}</span></label>`;
+  };
+
+  const renderReviewThumbs = (row) => {
+    const thumbs = row.thumbs.slice(0, 4);
+    if (!thumbs.length) return '<div class="review-thumbs is-empty"><span class="mono">no thumbnail</span></div>';
+    const caption = [row.date || 'undated', row.city || 'city unknown', `${row.photos} photo${row.photos === 1 ? '' : 's'}`].join(' · ');
+    return `<div class="review-thumbs thumb-strip">${thumbs
+      .map(
+        (src, index) =>
+          `<button type="button" class="thumb-open" data-action="open-lightbox" data-thumb-index="${index}" data-src="${escapeHtml(src)}" data-caption="${escapeHtml(caption)}" aria-label="Open photo ${index + 1} from ${escapeHtml(row.date || 'unknown date')}"><img src="${escapeHtml(src)}" alt="Food photo from ${escapeHtml(row.date || 'unknown date')}, ${index + 1}" loading="lazy" decoding="async" /></button>`,
+      )
+      .join('')}</div>`;
+  };
+
+  const renderPlaceThumbs = (place) => {
+    const all = placeThumbs(place);
+    const active = all.filter((src) => !isPhotoDiscarded(src));
+    const discarded = all.filter(isPhotoDiscarded);
+    if (!active.length) {
+      const label = all.length && discarded.length ? 'all photos marked garbage' : 'no thumbnail';
+      return `<div class="review-thumbs is-empty"><span class="mono">${label}</span></div>`;
+    }
+    const caption = [place.name, place.city, `${active.length} photo${active.length === 1 ? '' : 's'}`].filter(Boolean).join(' · ');
+    return `<div class="review-thumbs thumb-strip">${active
+      .map((src, index) => {
+        const key = photoKeyFromThumb(src);
+        return `<div class="thumb-item"><button type="button" class="thumb-open" data-action="open-lightbox" data-thumb-index="${index}" data-src="${escapeHtml(src)}" data-caption="${escapeHtml(caption)}" aria-label="Open photo ${index + 1} of ${escapeHtml(place.name)}"><img src="${escapeHtml(src)}" alt="Food photo from ${escapeHtml(place.name)}" loading="lazy" decoding="async" /></button>${
+          key
+            ? `<button type="button" class="thumb-discard" data-action="discard-photo" data-photo-key="${escapeHtml(key)}" data-place-id="${escapeHtml(place.id)}" aria-label="Mark photo as garbage" title="Mark photo as garbage">×</button>`
+            : ''
+        }</div>`;
       })
+      .join('')}</div>`;
+  };
+
+  const renderReviewCard = (row) => {
+    const kindLabel = row.kind === 'no-venue' ? 'no venue' : 'no GPS';
+    const kindClass = row.kind === 'no-venue' ? 'venue' : 'gps';
+    const cityLabel = row.city ? `near ${row.city}` : 'city unknown — fill it in';
+    const photoLabel = `${row.photos} photo${row.photos === 1 ? '' : 's'}`;
+    const key = reviewKey(row.id);
+    const source = row.source || 'immich';
+    return `
+      <article class="review-card card" tabindex="0" data-card-key="${escapeHtml(key)}" data-card-type="review" data-card-id="${escapeHtml(row.id)}" data-review-id="${escapeHtml(row.id)}" data-kind="${escapeHtml(row.kind)}" data-city="${escapeHtml(row.city || '')}" data-source="${escapeHtml(source)}" data-date="${escapeHtml(row.date || '')}" data-photos="${row.photos}">
+        <div class="card-select-row">
+          ${checkboxHtml(key, `select unresolved item ${row.date || row.id}`)}
+          <span class="badge badge-source">${escapeHtml(source)}</span>
+          <button type="button" class="btn-ghost btn-small danger card-quick" data-action="discard-review" data-review-id="${escapeHtml(row.id)}" title="Discard as garbage (X)">×</button>
+        </div>
+        ${renderReviewThumbs(row)}
+        <div class="review-card-body">
+          <div class="review-card-top">
+            <span class="badge badge-kind badge-kind-${kindClass}">${escapeHtml(kindLabel)}</span>
+            <span class="review-photos mono">${escapeHtml(photoLabel)}</span>
+          </div>
+          <p class="review-date mono">${escapeHtml(row.date || 'date unknown')}</p>
+          <p class="review-city">${escapeHtml(cityLabel)}</p>
+          ${row.reason ? `<p class="review-reason">${escapeHtml(row.reason)}</p>` : ''}
+          <div class="review-actions">
+            <button type="button" class="btn-primary btn-small" data-action="use-review" data-review-id="${escapeHtml(row.id)}">add place</button>
+            <button type="button" class="btn-ghost btn-small danger" data-action="discard-review" data-review-id="${escapeHtml(row.id)}" title="Discard as garbage (X)">discard</button>
+          </div>
+        </div>
+      </article>`;
+  };
+
+  const renderPlaceCard = (place) => {
+    const meta = [place.area, place.city].filter(Boolean).join(' · ');
+    const visits = visitLabel(place);
+    const active = activeThumbs(place);
+    const discardedCount = placeThumbs(place).length - active.length;
+    const key = placeKey(place.id);
+    const photoLabel = `${active.length} photo${active.length === 1 ? '' : 's'}${discardedCount ? ` · ${discardedCount} discarded` : ''}`;
+    return `
+      <article class="place-card card review-card" tabindex="0" data-card-key="${escapeHtml(key)}" data-card-type="place" data-card-id="${escapeHtml(place.id)}" data-place-id="${escapeHtml(place.id)}" data-city="${escapeHtml(place.city || '')}" data-source="${escapeHtml(place.source || 'manual')}" data-status="${escapeHtml(place.status)}" data-date="${escapeHtml(place.lastVisit || place.firstVisit || '')}" data-photos="${active.length}">
+        <div class="card-select-row">
+          ${checkboxHtml(key, `select ${place.name || place.id}`)}
+          <span class="badge badge-kind badge-kind-classified">classified</span>
+          <span class="badge badge-source">${escapeHtml(place.source || 'manual')}</span>
+          <button type="button" class="btn-ghost btn-small danger card-quick" data-action="discard-place" data-id="${escapeHtml(place.id)}" title="Discard as garbage (X)">×</button>
+        </div>
+        ${renderPlaceThumbs(place)}
+        <div class="review-card-body">
+          <div class="review-card-top">
+            <span class="badge badge-${escapeHtml(place.status)}">${escapeHtml(place.status)}</span>
+            <span class="review-photos mono">${escapeHtml(photoLabel)}</span>
+          </div>
+          <h3>${escapeHtml(place.name || '(unnamed)')}</h3>
+          ${meta ? `<p class="place-meta mono">${escapeHtml(meta)}</p>` : ''}
+          ${visits ? `<p class="place-when mono">${escapeHtml(visits)}</p>` : ''}
+          ${place.cuisine ? `<p class="place-detail">${escapeHtml(place.cuisine)}</p>` : ''}
+          ${place.note ? `<p class="place-note">${escapeHtml(place.note)}</p>` : ''}
+          <div class="place-actions">
+            <button type="button" class="btn-ghost btn-small" data-action="edit" data-id="${escapeHtml(place.id)}">edit</button>
+            <button type="button" class="btn-ghost btn-small danger" data-action="delete" data-id="${escapeHtml(place.id)}">delete</button>
+            <button type="button" class="btn-ghost btn-small danger" data-action="discard-place" data-id="${escapeHtml(place.id)}">discard</button>
+          </div>
+        </div>
+      </article>`;
+  };
+
+  const renderDiscardedThumbs = (place, thumbs) => {
+    if (!thumbs.length) return '';
+    const caption = [place.name, place.city].filter(Boolean).join(' · ');
+    return `<div class="review-thumbs thumb-strip discarded-strip">${thumbs
+      .map((src, index) => {
+        const key = photoKeyFromThumb(src);
+        return `<div class="thumb-item is-discarded"><button type="button" class="thumb-open" data-action="open-lightbox" data-thumb-index="${index}" data-src="${escapeHtml(src)}" data-caption="${escapeHtml(caption || 'discarded photo')}" aria-label="Open discarded photo ${index + 1}"><img src="${escapeHtml(src)}" alt="Discarded food photo" loading="lazy" decoding="async" /></button>${
+          key
+            ? `<button type="button" class="btn-ghost btn-small" data-action="restore-photo" data-photo-key="${escapeHtml(key)}">restore</button>`
+            : ''
+        }</div>`;
+      })
+      .join('')}</div>`;
+  };
+
+  const renderDiscardedCard = (item) => {
+    if (item.type === 'row') {
+      const row = item.row;
+      const kindLabel = row.kind === 'no-venue' ? 'no venue' : 'no GPS';
+      const kindClass = row.kind === 'no-venue' ? 'venue' : 'gps';
+      const key = reviewKey(row.id);
+      return `
+        <article class="review-card card is-discarded-card" data-card-key="${escapeHtml(key)}" data-card-type="review-discarded" data-card-id="${escapeHtml(row.id)}" data-review-id="${escapeHtml(row.id)}" data-kind="${escapeHtml(row.kind)}" data-city="${escapeHtml(row.city || '')}" data-source="${escapeHtml(row.source || 'immich')}" data-date="${escapeHtml(row.date || '')}" data-photos="${row.photos}">
+          <div class="card-select-row">
+            ${checkboxHtml(key, `select discarded unresolved item ${row.date || row.id}`)}
+            <span class="badge badge-kind badge-kind-${kindClass}">${escapeHtml(kindLabel)}</span>
+            <span class="badge badge-source">${escapeHtml(row.source || 'immich')}</span>
+            <button type="button" class="btn-ghost btn-small card-quick" data-action="restore-review" data-review-id="${escapeHtml(row.id)}" title="Restore">↺</button>
+          </div>
+          ${renderReviewThumbs(row)}
+          <div class="review-card-body">
+            <div class="review-card-top">
+              <span class="badge badge-discarded">discarded</span>
+              <span class="review-photos mono">${row.photos} photo${row.photos === 1 ? '' : 's'}</span>
+            </div>
+            <p class="review-date mono">${escapeHtml(row.date || 'date unknown')}</p>
+            <p class="review-city">${escapeHtml(row.city ? `near ${row.city}` : 'city unknown')}</p>
+            ${row.reason ? `<p class="review-reason">${escapeHtml(row.reason)}</p>` : ''}
+            <div class="review-actions">
+              <button type="button" class="btn-ghost btn-small" data-action="restore-review" data-review-id="${escapeHtml(row.id)}">restore</button>
+            </div>
+          </div>
+        </article>`;
+    }
+    const place = item.place;
+    const meta = [place.area, place.city].filter(Boolean).join(' · ');
+    return `
+      <article class="place-card card review-card is-discarded-card" data-card-key="${escapeHtml(placeKey(place.id))}" data-card-type="place-discarded" data-card-id="${escapeHtml(place.id)}" data-place-id="${escapeHtml(place.id)}" data-city="${escapeHtml(place.city || '')}" data-source="${escapeHtml(place.source || 'manual')}" data-status="${escapeHtml(place.status)}" data-date="${escapeHtml(place.lastVisit || place.firstVisit || '')}" data-photos="${item.discardedThumbs.length || activeThumbs(place).length}">
+        <div class="card-select-row">
+          ${item.rowDiscarded ? checkboxHtml(placeKey(place.id), `select discarded ${place.name || place.id}`) : '<span class="card-select-spacer"></span>'}
+          <span class="badge badge-kind badge-kind-classified">classified</span>
+          <span class="badge badge-discarded">discarded</span>
+          ${item.rowDiscarded ? `<button type="button" class="btn-ghost btn-small card-quick" data-action="restore-place" data-id="${escapeHtml(place.id)}" title="Restore">↺</button>` : ''}
+        </div>
+        ${renderDiscardedThumbs(place, item.discardedThumbs)}
+        ${!item.discardedThumbs.length && item.rowDiscarded ? renderPlaceThumbs(place) : ''}
+        <div class="review-card-body">
+          <div class="review-card-top">
+            <span class="badge badge-${escapeHtml(place.status)}">${escapeHtml(place.status)}</span>
+            <span class="review-photos mono">${item.discardedThumbs.length ? `${item.discardedThumbs.length} discarded photo${item.discardedThumbs.length === 1 ? '' : 's'}` : 'discarded place'}</span>
+          </div>
+          <h3>${escapeHtml(place.name || '(unnamed)')}</h3>
+          ${meta ? `<p class="place-meta mono">${escapeHtml(meta)}</p>` : ''}
+          ${item.rowDiscarded ? `<p class="review-reason">This place is excluded from exports and future imports until restored.</p>` : '<p class="review-reason">These photos are marked as garbage; the place itself is still classified.</p>'}
+          <div class="place-actions">
+            ${item.rowDiscarded ? `<button type="button" class="btn-ghost btn-small" data-action="restore-place" data-id="${escapeHtml(place.id)}">restore place</button>` : ''}
+          </div>
+        </div>
+      </article>`;
+  };
+
+  const renderUnknownDiscardCard = () => {
+    const unknown = unknownDiscards();
+    if (!unknown.assetIds.length && !unknown.rows.length) return '';
+    const rowsHtml = unknown.rows
+      .map(
+        (id) =>
+          `<li><span class="mono">${escapeHtml(id)}</span> <button type="button" class="btn-ghost btn-small" data-action="restore-row-id" data-row-id="${escapeHtml(id)}">restore</button></li>`,
+      )
       .join('');
+    const assetsHtml = unknown.assetIds
+      .map(
+        (id) =>
+          `<li><span class="mono">${escapeHtml(id)}</span> <button type="button" class="btn-ghost btn-small" data-action="restore-asset-id" data-asset-id="${escapeHtml(id)}">restore</button></li>`,
+      )
+      .join('');
+    return `
+      <article class="review-card token-card">
+        <div class="review-card-body">
+          <div class="review-card-top">
+            <span class="badge badge-discarded">imported discard</span>
+          </div>
+          <p class="panel-help">These discard entries do not match an item currently loaded in this browser (for example, asset IDs from an earlier preload or a private discard file). They are kept in <code>discard.json</code> until restored.</p>
+          ${unknown.rows.length ? `<h4 class="mono">rows (${unknown.rows.length})</h4><ul class="token-list">${rowsHtml}</ul>` : ''}
+          ${unknown.assetIds.length ? `<h4 class="mono">asset / photo ids (${unknown.assetIds.length})</h4><ul class="token-list">${assetsHtml}</ul>` : ''}
+        </div>
+      </article>`;
   };
 
   const renderReview = () => {
     const node = $('review-list');
-    if (!node) return;
-    const rows = unresolvedRows();
-    const allCount = state.reviewRows.length;
-    const resolvedCount = allCount - rows.length;
+    const rows = filteredReviewRows();
+    const totalUnresolved = unresolvedRows().length;
+    const allRows = state.reviewRows.length;
+    const converted = state.reviewRows.filter(
+      (row) => row.convertedPlaceId && state.places.some((place) => place.id === row.convertedPlaceId),
+    ).length;
     const info = $('review-file-info');
     if (info) {
       const sourceLabel =
         state.reviewSource === 'csv'
           ? `private CSV${state.reviewFileName ? ` (${state.reviewFileName})` : ''}`
           : 'public food-review.json';
-      info.textContent = allCount
-        ? `${rows.length} unresolved · ${resolvedCount} resolved · source: ${sourceLabel}`
+      info.textContent = allRows
+        ? `${rows.length} shown of ${totalUnresolved} unresolved · ${converted} resolved · ${discardCount()} discarded · source: ${sourceLabel}`
         : 'No unresolved items loaded.';
+    }
+    if (!node) return;
+    if (!totalUnresolved) {
+      node.innerHTML =
+        '<p class="editor-empty">No unresolved items left. Add another place manually below, click <strong>restore preloaded</strong> to bring the original list back, or check the <strong>Discarded</strong> view.</p>';
+      return;
     }
     if (!rows.length) {
       node.innerHTML =
-        '<p class="editor-empty">No unresolved items left. Add another place manually below, or click <strong>restore preloaded</strong> to bring the original list back.</p>';
+        '<p class="editor-empty">No unresolved items match these filters. <button type="button" class="btn-ghost btn-small" data-action="reset-filters">reset filters</button></p>';
       return;
     }
-    node.innerHTML = rows
-      .map((row) => {
-        const kindLabel = row.kind === 'no-venue' ? 'no venue' : 'no GPS';
-        const kindClass = row.kind === 'no-venue' ? 'venue' : 'gps';
-        const cityLabel = row.city ? `near ${row.city}` : 'city unknown — fill it in';
-        const photoLabel = `${row.photos} photo${row.photos === 1 ? '' : 's'}`;
-        const thumbs = row.thumbs.length
-          ? `<div class="review-thumbs">${row.thumbs
-              .map(
-                (src, index) =>
-                  `<img src="${escapeHtml(src)}" alt="Food photo from ${escapeHtml(row.date || 'unknown date')}, ${index + 1}" loading="lazy" decoding="async" />`,
-              )
-              .join('')}</div>`
-          : '<div class="review-thumbs is-empty"><span class="mono">no thumbnail</span></div>';
-        return `
-          <article class="review-card" data-review-id="${escapeHtml(row.id)}">
-            ${thumbs}
-            <div class="review-card-body">
-              <div class="review-card-top">
-                <span class="badge badge-kind badge-kind-${kindClass}">${escapeHtml(kindLabel)}</span>
-                <span class="review-photos mono">${escapeHtml(photoLabel)}</span>
-              </div>
-              <p class="review-date mono">${escapeHtml(row.date || 'date unknown')}</p>
-              <p class="review-city">${escapeHtml(cityLabel)}</p>
-              ${row.reason ? `<p class="review-reason">${escapeHtml(row.reason)}</p>` : ''}
-              <div class="review-actions">
-                <button type="button" class="btn-primary btn-small" data-action="use-review" data-review-id="${escapeHtml(row.id)}">add place</button>
-              </div>
-            </div>
-          </article>`;
-      })
-      .join('');
+    node.innerHTML = rows.map((row) => renderReviewCard(row)).join('');
+  };
+
+  const renderPlaces = () => {
+    const node = $('places-list');
+    if (!node) return;
+    const places = filteredPlaces();
+    if (!activePlaces().length) {
+      node.innerHTML =
+        '<p class="editor-empty">No places yet. Use a card in the Unresolved tab to add one, or click <strong>reset to site data</strong> / <strong>reset to new place</strong> to add a place manually.</p>';
+      return;
+    }
+    if (!places.length) {
+      node.innerHTML =
+        '<p class="editor-empty">No classified places match these filters. <button type="button" class="btn-ghost btn-small" data-action="reset-filters">reset filters</button></p>';
+      return;
+    }
+    node.innerHTML = places.map((place) => renderPlaceCard(place)).join('');
+  };
+
+  const renderDiscarded = () => {
+    const node = $('discarded-list');
+    if (!node) return;
+    const items = discardedItems();
+    const unknownCard = renderUnknownDiscardCard();
+    if (!items.length && !unknownCard) {
+      node.innerHTML =
+        '<p class="editor-empty">Nothing discarded yet. Use the × button or select cards and choose <strong>discard (garbage)</strong> to hide garbage here.</p>';
+      return;
+    }
+    node.innerHTML = items.map((item) => renderDiscardedCard(item)).join('') + unknownCard;
+  };
+
+  const currentShownKeys = () => {
+    if (state.tab === 'unresolved') return filteredReviewRows().map((row) => reviewKey(row.id));
+    if (state.tab === 'classified') return filteredPlaces().map((place) => placeKey(place.id));
+    return discardedItems()
+      .filter((item) => item.type === 'row' || (item.type === 'place' && item.rowDiscarded))
+      .map((item) => item.key);
+  };
+
+  const renderSelectionBar = () => {
+    const shownKeys = currentShownKeys();
+    const selectedCount = state.selected.size;
+    const countNode = $('selection-count');
+    if (countNode) countNode.textContent = `${selectedCount} selected of ${shownKeys.length} shown`;
+    const selectAll = $('select-all-shown');
+    if (selectAll) {
+      const allSelected = shownKeys.length > 0 && shownKeys.every((key) => state.selected.has(key));
+      selectAll.textContent = allSelected
+        ? `clear shown selection (${shownKeys.length})`
+        : `select all shown (${shownKeys.length})`;
+    }
+    const main = $('bulk-main');
+    const discarded = $('bulk-discarded');
+    if (main) main.hidden = state.tab === 'discarded';
+    if (discarded) discarded.hidden = state.tab !== 'discarded';
+    for (const id of [
+      'bulk-discard',
+      'bulk-delete',
+      'bulk-apply-city',
+      'bulk-apply-status',
+      'bulk-apply-note',
+      'bulk-restore',
+    ]) {
+      const button = $(id);
+      if (button) button.disabled = selectedCount === 0;
+    }
+  };
+
+  const renderLightbox = () => {
+    const node = $('lightbox');
+    if (!node) return;
+    const current = state.lightbox;
+    if (!current || !current.items.length) {
+      node.hidden = true;
+      node.classList.remove('is-open');
+      return;
+    }
+    const index = Math.max(0, Math.min(current.index, current.items.length - 1));
+    current.index = index;
+    const item = current.items[index];
+    const img = $('lightbox-img');
+    const caption = $('lightbox-caption');
+    if (img) {
+      img.src = item.src;
+      img.alt = item.caption || 'Food photo';
+    }
+    if (caption) {
+      caption.textContent = `${item.caption || 'Food photo'}${current.items.length > 1 ? ` · ${index + 1}/${current.items.length}` : ''}`;
+    }
+    const prev = $('lightbox-prev');
+    const next = $('lightbox-next');
+    if (prev) prev.hidden = current.items.length <= 1;
+    if (next) next.hidden = current.items.length <= 1;
+    node.hidden = false;
+    node.classList.add('is-open');
+  };
+
+  const openLightbox = (items, index) => {
+    if (!items.length) return;
+    state.lightbox = { items, index: Math.max(0, Number(index) || 0) };
+    renderLightbox();
+    $('lightbox-close')?.focus?.();
+  };
+
+  const closeLightbox = () => {
+    state.lightbox = null;
+    renderLightbox();
   };
 
   const renderAll = () => {
     renderStats();
-    renderPlaces();
+    renderTabs();
+    renderCityOptions();
     renderReview();
+    renderPlaces();
+    renderDiscarded();
+    renderSelectionBar();
+    renderLightbox();
+  };
+
+  const clearSelection = () => {
+    state.selected.clear();
+    state.lastSelectedKey = null;
   };
 
   const field = (id) => $(id);
@@ -696,11 +1349,84 @@ export function initFoodEditor(baseData, baseReviewData = []) {
     state.reviewRows = state.reviewRows.map((row) =>
       row.convertedPlaceId === placeId ? { ...row, convertedPlaceId: null } : row,
     );
+    state.selected.delete(placeKey(placeId));
     if (state.editingId === placeId) resetForm();
     saveState();
     renderAll();
     const back = place.reviewRowId ? ' Its unresolved card is back in the list.' : '';
     setStatus(`Deleted ${place.name}.${back}`);
+  };
+
+  const discardReview = (rowId) => {
+    const row = state.reviewRows.find((entry) => entry.id === rowId);
+    if (!row) return;
+    state.discard.rows.add(rowId);
+    state.selected.delete(reviewKey(rowId));
+    saveState();
+    renderAll();
+    setStatus(`Discarded unresolved item ${row.date || rowId}${row.city ? ` near ${row.city}` : ''}.`);
+  };
+
+  const discardPlace = (placeId) => {
+    const place = state.places.find((entry) => entry.id === placeId);
+    if (!place) return;
+    state.discard.rows.add(placeId);
+    state.selected.delete(placeKey(placeId));
+    if (state.editingId === placeId) resetForm();
+    saveState();
+    renderAll();
+    setStatus(`Discarded ${place.name}. It is excluded from exports and future imports.`);
+  };
+
+  const restoreReview = (rowId) => {
+    const row = state.reviewRows.find((entry) => entry.id === rowId);
+    if (!row || !state.discard.rows.has(rowId)) return;
+    state.discard.rows.delete(rowId);
+    state.selected.delete(reviewKey(rowId));
+    saveState();
+    renderAll();
+    setStatus(`Restored unresolved item ${row.date || rowId}.`);
+  };
+
+  const restorePlace = (placeId) => {
+    const place = state.places.find((entry) => entry.id === placeId);
+    if (!place || !state.discard.rows.has(placeId)) return;
+    state.discard.rows.delete(placeId);
+    state.selected.delete(placeKey(placeId));
+    saveState();
+    renderAll();
+    setStatus(`Restored ${place.name}.`);
+  };
+
+  const discardPhoto = (photoKey, placeId) => {
+    if (!photoKey) return;
+    state.discard.assetIds.add(photoKey);
+    saveState();
+    renderAll();
+    const place = state.places.find((entry) => entry.id === placeId);
+    setStatus(`Marked a photo${place ? ` from ${place.name}` : ''} as garbage.`);
+  };
+
+  const restorePhoto = (photoKey) => {
+    if (!photoKey || !state.discard.assetIds.has(photoKey)) return;
+    state.discard.assetIds.delete(photoKey);
+    saveState();
+    renderAll();
+    setStatus('Restored photo to its place.');
+  };
+
+  const restoreAssetId = (assetId) => {
+    if (!state.discard.assetIds.delete(assetId)) return;
+    saveState();
+    renderAll();
+    setStatus('Removed that asset id from the discard list.');
+  };
+
+  const restoreRowId = (rowId) => {
+    if (!state.discard.rows.delete(rowId)) return;
+    saveState();
+    renderAll();
+    setStatus('Removed that row id from the discard list.');
   };
 
   const savePlaceFromForm = (event) => {
@@ -808,10 +1534,11 @@ export function initFoodEditor(baseData, baseReviewData = []) {
     state.reviewRows = state.reviewRows.map((row) =>
       row.convertedPlaceId && !placeIds.has(row.convertedPlaceId) ? { ...row, convertedPlaceId: null } : row,
     );
+    clearSelection();
     resetForm();
     saveState();
     renderAll();
-    setStatus('Reset places to the site food.json. Unresolved items kept.');
+    setStatus('Reset places to the site food.json. Unresolved items and discards kept.');
   };
 
   const restorePreloadedReview = () => {
@@ -827,6 +1554,7 @@ export function initFoodEditor(baseData, baseReviewData = []) {
     const input = field('review-file-input');
     if (input) input.value = '';
     if (state.draftReviewRowId && !state.reviewRows.some((row) => row.id === state.draftReviewRowId)) resetForm();
+    clearSelection();
     saveState();
     renderAll();
     setStatus(`Restored ${state.reviewRows.length} preloaded unresolved item${state.reviewRows.length === 1 ? '' : 's'}.`);
@@ -847,6 +1575,7 @@ export function initFoodEditor(baseData, baseReviewData = []) {
       state.reviewRows = rows;
       state.reviewSource = 'csv';
       state.reviewFileName = file.name || 'food-review.csv';
+      clearSelection();
       saveState();
       renderAll();
       setStatus(`Loaded ${rows.length} review row${rows.length === 1 ? '' : 's'} from ${file.name || 'CSV'}.`);
@@ -868,26 +1597,397 @@ export function initFoodEditor(baseData, baseReviewData = []) {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
+  const exportDiscard = () => {
+    const data = buildDiscardJson(state.discard);
+    download('discard.json', `${JSON.stringify(data, null, 2)}\n`, 'application/json;charset=utf-8');
+    setStatus(
+      `Exported discard.json (${data.assetIds.length} asset/photo id${data.assetIds.length === 1 ? '' : 's'}, ${data.rows.length} row${data.rows.length === 1 ? '' : 's'}) — private, keep it out of git.`,
+    );
+  };
+
+  const handleDiscardFile = async (file) => {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const incoming = parseDiscardJson(text);
+      for (const id of incoming.assetIds) state.discard.assetIds.add(id);
+      for (const id of incoming.rows) state.discard.rows.add(id);
+      clearSelection();
+      saveState();
+      renderAll();
+      setStatus(
+        `Imported discard.json: ${incoming.assetIds.length} asset/photo id${incoming.assetIds.length === 1 ? '' : 's'}, ${incoming.rows.length} row${incoming.rows.length === 1 ? '' : 's'} added.`,
+      );
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not read that discard file.', true);
+    }
+  };
+
   const exportFood = () => {
-    const data = buildFoodJson(state.places, { generatedFrom: state.generatedFrom });
+    const data = buildFoodJson(activePlaces(), { generatedFrom: state.generatedFrom });
     download('food.json', `${JSON.stringify(data, null, 2)}\n`, 'application/json;charset=utf-8');
     setStatus(`Exported food.json (${data.places.length} places) — public schema, no addresses or coordinates.`);
   };
 
   const exportBeli = () => {
-    download('beli-import.csv', buildBeliCsv(state.places), 'text/csv;charset=utf-8');
+    download('beli-import.csv', buildBeliCsv(activePlaces()), 'text/csv;charset=utf-8');
     setStatus('Exported beli-import.csv — private: it may contain addresses and visit dates.');
   };
 
   const exportWant = () => {
-    download('google-maps-want.csv', buildWantCsv(state.places), 'text/csv;charset=utf-8');
+    download('google-maps-want.csv', buildWantCsv(activePlaces()), 'text/csv;charset=utf-8');
     setStatus('Exported google-maps-want.csv.');
+  };
+
+  /* ── Selection + bulk actions ──────────────────────────────── */
+
+  const updateSelectionDom = () => {
+    for (const checkbox of document.querySelectorAll('input[data-select-key]')) {
+      const key = checkbox.getAttribute('data-select-key');
+      if (key) checkbox.checked = state.selected.has(key);
+    }
+    renderSelectionBar();
+  };
+
+  const toggleSelectAllShown = () => {
+    const shownKeys = currentShownKeys();
+    if (!shownKeys.length) return;
+    const allSelected = shownKeys.every((key) => state.selected.has(key));
+    if (allSelected) {
+      for (const key of shownKeys) state.selected.delete(key);
+    } else {
+      for (const key of shownKeys) state.selected.add(key);
+    }
+    state.lastSelectedKey = null;
+    updateSelectionDom();
+    setStatus(
+      allSelected
+        ? `Cleared selection for ${shownKeys.length} shown item${shownKeys.length === 1 ? '' : 's'}.`
+        : `Selected all ${shownKeys.length} shown item${shownKeys.length === 1 ? '' : 's'}.`,
+    );
+  };
+
+  const handleSelectionChange = (event) => {
+    const checkbox = event.target?.closest?.('input[data-select-key]');
+    if (!checkbox) return;
+    const key = checkbox.getAttribute('data-select-key');
+    if (!key) return;
+    const shownKeys = currentShownKeys();
+    if (event.shiftKey && state.lastSelectedKey && shownKeys.includes(state.lastSelectedKey)) {
+      const start = shownKeys.indexOf(state.lastSelectedKey);
+      const end = shownKeys.indexOf(key);
+      if (start !== -1 && end !== -1) {
+        const lo = Math.min(start, end);
+        const hi = Math.max(start, end);
+        for (let index = lo; index <= hi; index += 1) {
+          if (checkbox.checked) state.selected.add(shownKeys[index]);
+          else state.selected.delete(shownKeys[index]);
+        }
+      }
+    } else if (checkbox.checked) {
+      state.selected.add(key);
+    } else {
+      state.selected.delete(key);
+    }
+    state.lastSelectedKey = key;
+    updateSelectionDom();
+  };
+
+  const selectedTargets = () => {
+    const targets = [];
+    for (const key of state.selected) {
+      const separator = key.indexOf(':');
+      if (separator === -1) continue;
+      const type = key.slice(0, separator);
+      const id = key.slice(separator + 1);
+      if (type === 'review') {
+        const row = state.reviewRows.find((entry) => entry.id === id);
+        if (row) targets.push({ type: 'review', id, row });
+      } else if (type === 'place') {
+        const place = state.places.find((entry) => entry.id === id);
+        if (place) targets.push({ type: 'place', id, place });
+      }
+    }
+    return targets;
+  };
+
+  const bulkDiscard = () => {
+    const targets = selectedTargets();
+    if (!targets.length) return;
+    for (const target of targets) state.discard.rows.add(target.id);
+    clearSelection();
+    saveState();
+    renderAll();
+    setStatus(`Discarded ${targets.length} item${targets.length === 1 ? '' : 's'} as garbage.`);
+  };
+
+  const bulkRestore = () => {
+    const targets = selectedTargets();
+    if (!targets.length) return;
+    let restored = 0;
+    for (const target of targets) {
+      if (state.discard.rows.delete(target.id)) restored += 1;
+    }
+    clearSelection();
+    saveState();
+    renderAll();
+    setStatus(`Restored ${restored} item${restored === 1 ? '' : 's'}.`);
+  };
+
+  const bulkDelete = () => {
+    const targets = selectedTargets();
+    if (!targets.length) return;
+    const placeIds = new Set(targets.filter((target) => target.type === 'place').map((target) => target.id));
+    const reviewIds = new Set(targets.filter((target) => target.type === 'review').map((target) => target.id));
+    if (placeIds.size) {
+      state.places = state.places.filter((place) => !placeIds.has(place.id));
+      state.reviewRows = state.reviewRows.map((row) =>
+        row.convertedPlaceId && placeIds.has(row.convertedPlaceId) ? { ...row, convertedPlaceId: null } : row,
+      );
+      if (state.editingId && placeIds.has(state.editingId)) resetForm();
+    }
+    if (reviewIds.size) {
+      state.reviewRows = state.reviewRows.filter((row) => !reviewIds.has(row.id));
+      if (state.draftReviewRowId && reviewIds.has(state.draftReviewRowId)) resetForm();
+    }
+    clearSelection();
+    saveState();
+    renderAll();
+    setStatus(
+      `Deleted ${placeIds.size} place${placeIds.size === 1 ? '' : 's'} and ${reviewIds.size} unresolved item${reviewIds.size === 1 ? '' : 's'}.`,
+    );
+  };
+
+  const bulkApplyCity = () => {
+    const targets = selectedTargets();
+    const city = String(field('bulk-city')?.value ?? '').trim();
+    if (!targets.length) return;
+    if (!city) {
+      setStatus('Enter a city before applying it to the selection.', true);
+      return;
+    }
+    for (const target of targets) {
+      if (target.type === 'place') target.place.city = city;
+      else if (target.type === 'review') target.row.city = city;
+    }
+    const input = field('bulk-city');
+    if (input) input.value = '';
+    clearSelection();
+    saveState();
+    renderAll();
+    setStatus(`Set city to ${city} for ${targets.length} item${targets.length === 1 ? '' : 's'}.`);
+  };
+
+  const bulkApplyStatus = () => {
+    const targets = selectedTargets();
+    const statusValue = field('bulk-status')?.value === 'want' ? 'want' : 'been';
+    if (!targets.length) return;
+    const places = targets.filter((target) => target.type === 'place');
+    for (const target of places) target.place.status = statusValue;
+    clearSelection();
+    saveState();
+    renderAll();
+    setStatus(
+      places.length
+        ? `Set status to ${statusValue} for ${places.length} place${places.length === 1 ? '' : 's'}.`
+        : 'Status applies to classified places; no places were selected.',
+    );
+  };
+
+  const bulkApplyNote = () => {
+    const targets = selectedTargets();
+    const note = String(field('bulk-note')?.value ?? '').trim();
+    if (!targets.length) return;
+    if (!note) {
+      setStatus('Enter a note before adding it to the selection.', true);
+      return;
+    }
+    const places = targets.filter((target) => target.type === 'place');
+    for (const target of places) {
+      target.place.note = target.place.note ? `${target.place.note}; ${note}` : note;
+    }
+    const input = field('bulk-note');
+    if (input) input.value = '';
+    clearSelection();
+    saveState();
+    renderAll();
+    setStatus(
+      places.length
+        ? `Added the note to ${places.length} place${places.length === 1 ? '' : 's'}.`
+        : 'Notes apply to classified places; no places were selected.',
+    );
+  };
+
+  /* ── Card actions ──────────────────────────────────────────── */
+
+  const resetFilters = () => {
+    state.filters = {
+      search: '',
+      kind: 'all',
+      city: 'all',
+      source: 'all',
+      status: 'all',
+      dateFrom: '',
+      dateTo: '',
+      sort: 'date-desc',
+    };
+    const values = {
+      'filter-search': '',
+      'filter-kind': 'all',
+      'filter-city': 'all',
+      'filter-source': 'all',
+      'filter-status': 'all',
+      'filter-date-from': '',
+      'filter-date-to': '',
+      'filter-sort': 'date-desc',
+    };
+    for (const [id, val] of Object.entries(values)) {
+      const node = $(id);
+      if (node) node.value = val;
+    }
+    clearSelection();
+    renderAll();
+    setStatus('Filters reset.');
+  };
+
+  const handleActionClick = (event) => {
+    const actionNode = event.target?.closest?.('[data-action]');
+    if (!actionNode) return;
+    const action = actionNode.dataset.action;
+    if (action === 'open-lightbox') {
+      event.preventDefault();
+      const card = actionNode.closest('[data-card-key], .review-card, .place-card') || actionNode.parentElement;
+      const buttons = card ? [...card.querySelectorAll('.thumb-open[data-action="open-lightbox"]')] : [actionNode];
+      const items = buttons.map((button) => ({
+        src: button.dataset.src || button.querySelector('img')?.getAttribute('src') || '',
+        caption: button.dataset.caption || '',
+      }));
+      const index = buttons.indexOf(actionNode);
+      openLightbox(items.filter((item) => item.src), Math.max(0, index));
+      return;
+    }
+    if (action === 'use-review') {
+      const row = state.reviewRows.find((entry) => entry.id === actionNode.dataset.reviewId);
+      if (row) startAdd(row);
+      return;
+    }
+    if (action === 'edit') {
+      startEdit(actionNode.dataset.id);
+      return;
+    }
+    if (action === 'delete') {
+      deletePlace(actionNode.dataset.id);
+      return;
+    }
+    if (action === 'discard-review') {
+      discardReview(actionNode.dataset.reviewId);
+      return;
+    }
+    if (action === 'discard-place') {
+      discardPlace(actionNode.dataset.id);
+      return;
+    }
+    if (action === 'restore-review') {
+      restoreReview(actionNode.dataset.reviewId);
+      return;
+    }
+    if (action === 'restore-place') {
+      restorePlace(actionNode.dataset.id);
+      return;
+    }
+    if (action === 'discard-photo') {
+      discardPhoto(actionNode.dataset.photoKey, actionNode.dataset.placeId);
+      return;
+    }
+    if (action === 'restore-photo') {
+      restorePhoto(actionNode.dataset.photoKey);
+      return;
+    }
+    if (action === 'restore-row-id') {
+      restoreRowId(actionNode.dataset.rowId);
+      return;
+    }
+    if (action === 'restore-asset-id') {
+      restoreAssetId(actionNode.dataset.assetId);
+      return;
+    }
+    if (action === 'reset-filters') resetFilters();
+  };
+
+  const handleCardQuickKey = (event) => {
+    if (event.defaultPrevented || state.lightbox) return;
+    if (event.key !== 'Enter' && event.key !== 'x' && event.key !== 'X') return;
+    const target = event.target;
+    if (
+      target &&
+      typeof target.closest === 'function' &&
+      target.closest('input:not([type="checkbox"]), textarea, select, a, button')
+    ) {
+      return;
+    }
+    const card =
+      (target && typeof target.closest === 'function' ? target.closest('[data-card-key]') : null) ||
+      (document.activeElement && typeof document.activeElement.closest === 'function'
+        ? document.activeElement.closest('[data-card-key]')
+        : null);
+    if (!card) return;
+    const type = card.dataset.cardType;
+    const id = card.dataset.cardId;
+    if (!id) return;
+    const isCheckbox = target && typeof target.matches === 'function' && target.matches('input[type="checkbox"]');
+    if (event.key === 'Enter' && !isCheckbox) {
+      event.preventDefault();
+      if (type === 'review') {
+        const row = state.reviewRows.find((entry) => entry.id === id);
+        if (row) startAdd(row);
+      } else if (type === 'place') {
+        startEdit(id);
+      }
+      return;
+    }
+    if (event.key === 'x' || event.key === 'X') {
+      event.preventDefault();
+      if (type === 'review') discardReview(id);
+      else if (type === 'place') discardPlace(id);
+      else if (type === 'review-discarded') restoreReview(id);
+      else if (type === 'place-discarded') restorePlace(id);
+    }
+  };
+
+  const updateFilterFromControl = (id) => {
+    const node = $(id);
+    if (!node) return;
+    const map = {
+      'filter-search': 'search',
+      'filter-kind': 'kind',
+      'filter-city': 'city',
+      'filter-source': 'source',
+      'filter-status': 'status',
+      'filter-date-from': 'dateFrom',
+      'filter-date-to': 'dateTo',
+      'filter-sort': 'sort',
+    };
+    const key = map[id];
+    if (!key) return;
+    state.filters[key] = node.value;
+    clearSelection();
+    renderAll();
+  };
+
+  /* ── Lightbox controls ─────────────────────────────────────── */
+
+  const stepLightbox = (delta) => {
+    if (!state.lightbox || !state.lightbox.items.length) return;
+    const count = state.lightbox.items.length;
+    state.lightbox.index = (state.lightbox.index + delta + count) % count;
+    renderLightbox();
   };
 
   // Wire events.
   field('export-food')?.addEventListener('click', exportFood);
   field('export-beli')?.addEventListener('click', exportBeli);
   field('export-want')?.addEventListener('click', exportWant);
+  field('export-discard')?.addEventListener('click', exportDiscard);
   field('add-place')?.addEventListener('click', () => startAdd());
   field('merge-duplicates')?.addEventListener('click', mergeDuplicates);
   field('reset-site')?.addEventListener('click', resetToSiteData);
@@ -900,26 +2000,84 @@ export function initFoodEditor(baseData, baseReviewData = []) {
   field('place-form')?.addEventListener('submit', savePlaceFromForm);
   field('review-file-input')?.addEventListener('change', (event) => {
     const input = event.currentTarget;
-    const file = input?.files?.[0];
-    handleReviewFile(file);
+    handleReviewFile(input?.files?.[0]);
+  });
+  field('discard-file-input')?.addEventListener('change', (event) => {
+    const input = event.currentTarget;
+    handleDiscardFile(input?.files?.[0]);
+    if (input) input.value = '';
   });
 
-  field('places-list')?.addEventListener('click', (event) => {
-    const button = event.target?.closest?.('button[data-action]');
-    if (!button) return;
-    const action = button.dataset.action;
-    const id = button.dataset.id;
-    if (action === 'edit') startEdit(id);
-    else if (action === 'delete') deletePlace(id);
+  for (const tab of ['unresolved', 'classified', 'discarded']) {
+    field(`tab-${tab}`)?.addEventListener('click', () => {
+      if (state.tab === tab) return;
+      state.tab = tab;
+      clearSelection();
+      closeLightbox();
+      renderAll();
+    });
+  }
+
+  field('select-all-shown')?.addEventListener('click', toggleSelectAllShown);
+  field('clear-selection')?.addEventListener('click', () => {
+    clearSelection();
+    updateSelectionDom();
+    setStatus('Selection cleared.');
+  });
+  field('bulk-discard')?.addEventListener('click', bulkDiscard);
+  field('bulk-restore')?.addEventListener('click', bulkRestore);
+  field('bulk-delete')?.addEventListener('click', bulkDelete);
+  field('bulk-apply-city')?.addEventListener('click', bulkApplyCity);
+  field('bulk-apply-status')?.addEventListener('click', bulkApplyStatus);
+  field('bulk-apply-note')?.addEventListener('click', bulkApplyNote);
+  field('filter-reset')?.addEventListener('click', resetFilters);
+
+  for (const id of [
+    'filter-search',
+    'filter-kind',
+    'filter-city',
+    'filter-source',
+    'filter-status',
+    'filter-date-from',
+    'filter-date-to',
+    'filter-sort',
+  ]) {
+    const node = $(id);
+    if (!node) continue;
+    node.addEventListener(id === 'filter-search' ? 'input' : 'change', () => updateFilterFromControl(id));
+  }
+
+  for (const id of ['review-list', 'places-list', 'discarded-list']) {
+    const node = $(id);
+    if (!node) continue;
+    node.addEventListener('click', handleActionClick);
+    node.addEventListener('change', (event) => {
+      if (event.target?.matches?.('input[data-select-key]')) handleSelectionChange(event);
+    });
+  }
+
+  field('lightbox-close')?.addEventListener('click', closeLightbox);
+  field('lightbox-prev')?.addEventListener('click', () => stepLightbox(-1));
+  field('lightbox-next')?.addEventListener('click', () => stepLightbox(1));
+  field('lightbox')?.addEventListener('click', (event) => {
+    if (event.target === field('lightbox') || event.target?.classList?.contains('lightbox-backdrop')) closeLightbox();
   });
 
-  field('review-list')?.addEventListener('click', (event) => {
-    const button = event.target?.closest?.('button[data-action]');
-    if (!button) return;
-    if (button.dataset.action === 'use-review') {
-      const row = state.reviewRows.find((entry) => entry.id === button.dataset.reviewId);
-      if (row) startAdd(row);
+  document.addEventListener('keydown', (event) => {
+    if (state.lightbox) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeLightbox();
+      } else if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        stepLightbox(-1);
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        stepLightbox(1);
+      }
+      return;
     }
+    handleCardQuickKey(event);
   });
 
   loadState();
