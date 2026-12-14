@@ -58,7 +58,23 @@ if [ "${FOOD_SKIP_GIT:-0}" != "1" ]; then
   git merge --ff-only --quiet "origin/$BRANCH"
 fi
 
-node scripts/food-import.mjs "$@"
+TIMELINE_FILE="${FOOD_TIMELINE_FILE:-/srv/food-import/Timeline_pixel.json}"
+timeline_args=()
+has_timeline_arg=0
+for arg in "$@"; do
+  case "$arg" in
+    --timeline|--no-timeline) has_timeline_arg=1 ;;
+  esac
+done
+if [ "$has_timeline_arg" -eq 0 ] && [ -f "$TIMELINE_FILE" ]; then
+  timeline_args+=(--timeline "$TIMELINE_FILE")
+fi
+
+if [ "${#timeline_args[@]}" -gt 0 ]; then
+  node scripts/food-import.mjs "${timeline_args[@]}" "$@"
+else
+  node scripts/food-import.mjs "$@"
+fi
 
 if printf '%s\n' "$@" | grep -qx -- '--dry-run'; then
   echo "food-refresh: dry run, not committing"

@@ -1,0 +1,185 @@
+---
+import '../../styles/global.css';
+import '../../styles/food-editor.css';
+import foodData from '../../data/food.json';
+---
+
+<!doctype html>
+<html lang="en-CA">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex, nofollow" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="description" content="Private, local-only food list editor." />
+    <title>Food editor — Matheesan Manokaran</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" sizes="any" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+    <link rel="alternate icon" href="/favicon.ico" />
+  </head>
+  <body>
+    <main id="food-editor" class="editor-shell">
+      <div class="container">
+        <header class="editor-head">
+          <p class="section-label"><a href="/">matheesan.ca</a> / <a href="/food/">food</a> / editor</p>
+          <div class="editor-title-row">
+            <h1 class="section-title">Food <em>editor</em></h1>
+            <span class="editor-private mono">unlisted · noindex</span>
+          </div>
+          <p class="editor-deck">
+            Turn the private <code>food-review.csv</code> rows into Beli and site metadata, add manual
+            places, and export a public-safe <code>food.json</code>. The format matches what
+            <code>scripts/food-import.mjs</code> writes, and manual rows survive the daily Immich refresh.
+          </p>
+          <div class="editor-privacy">
+            <strong class="mono">privacy / local only</strong>
+            <p>
+              Everything runs in this browser tab. The review CSV and your edits stay in
+              <code>localStorage</code>; nothing is uploaded, tracked, or fetched from another origin,
+              and the export files are generated locally as Blobs.
+            </p>
+          </div>
+          <div id="editor-stats" class="editor-stats" aria-live="polite"></div>
+          <p id="editor-status" class="editor-status" role="status" aria-live="polite"></p>
+        </header>
+
+        <section class="editor-panel" aria-labelledby="export-title">
+          <div class="panel-head">
+            <div>
+              <p class="section-label">export</p>
+              <h2 id="export-title">Take it with you</h2>
+            </div>
+            <div class="panel-actions">
+              <button type="button" class="btn-primary" id="export-food">download food.json</button>
+              <button type="button" class="btn-ghost" id="export-beli">download beli-import.csv</button>
+              <button type="button" class="btn-ghost" id="export-want">download google-maps-want.csv</button>
+            </div>
+          </div>
+          <p class="editor-warning mono">
+            <strong>Private:</strong> <code>beli-import.csv</code> and <code>google-maps-want.csv</code>
+            can contain addresses and visit dates — keep them offline. <code>food.json</code> is
+            public-safe: month precision only, no addresses or coordinates.
+          </p>
+        </section>
+
+        <section class="editor-panel" id="review-panel" aria-labelledby="review-title">
+          <div class="panel-head">
+            <div>
+              <p class="section-label">01 / review</p>
+              <h2 id="review-title">Upload <code>food-review.csv</code></h2>
+            </div>
+            <div class="panel-actions">
+              <label class="btn-primary file-button" for="review-file-input">choose CSV</label>
+              <input id="review-file-input" class="sr-only" type="file" accept=".csv,text/csv" />
+              <button type="button" class="btn-ghost" id="clear-review">clear review upload</button>
+            </div>
+          </div>
+          <p class="panel-help">
+            Load the private <code>food-review.csv</code> from the importer. It is parsed locally
+            (<code>kind</code>, <code>date</code>, <code>photos</code>, <code>city</code>,
+            <code>lat</code>, <code>lon</code>, <code>reason</code>, plus Timeline columns when present).
+            Use a row to prefill the place form below.
+          </p>
+          <p id="review-file-info" class="mono panel-info"></p>
+          <div id="review-list" class="review-list"></div>
+        </section>
+
+        <section class="editor-panel" id="place-form-panel" aria-labelledby="form-title">
+          <div class="panel-head">
+            <div>
+              <p class="section-label">02 / place</p>
+              <h2 id="form-title">Add a place</h2>
+            </div>
+            <button type="button" class="btn-ghost" id="add-place">reset to new place</button>
+          </div>
+          <form id="place-form" class="place-form" novalidate>
+            <div class="form-grid">
+              <label class="field">
+                <span>name *</span>
+                <input id="place-name" name="name" type="text" autocomplete="off" required />
+              </label>
+              <label class="field">
+                <span>city *</span>
+                <input id="place-city" name="city" type="text" autocomplete="off" required />
+              </label>
+              <label class="field">
+                <span>area</span>
+                <input id="place-area" name="area" type="text" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>cuisine</span>
+                <input id="place-cuisine" name="cuisine" type="text" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>status</span>
+                <select id="place-status" name="status">
+                  <option value="been">been</option>
+                  <option value="want">want</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>link</span>
+                <input id="place-link" name="link" type="url" placeholder="https://…" />
+              </label>
+              <label class="field">
+                <span>first visit (month)</span>
+                <input id="place-first" name="firstVisit" type="month" />
+              </label>
+              <label class="field">
+                <span>last visit (month)</span>
+                <input id="place-last" name="lastVisit" type="month" />
+              </label>
+              <label class="field field-wide">
+                <span>address (private — used only in the private CSV exports)</span>
+                <textarea id="place-address" name="address" rows="2"></textarea>
+              </label>
+              <label class="field field-wide">
+                <span>note (public)</span>
+                <textarea id="place-note" name="note" rows="3"></textarea>
+              </label>
+            </div>
+            <div class="form-actions">
+              <button type="submit" class="btn-primary" id="save-place">save place</button>
+              <button type="button" class="btn-ghost" id="cancel-edit" hidden>cancel edit</button>
+              <span id="form-status" class="editor-status form-status" role="status" aria-live="polite"></span>
+            </div>
+          </form>
+        </section>
+
+        <section class="editor-panel" id="places-panel" aria-labelledby="places-title">
+          <div class="panel-head">
+            <div>
+              <p class="section-label">03 / list</p>
+              <h2 id="places-title">Been / Want</h2>
+            </div>
+            <div class="panel-actions">
+              <button type="button" class="btn-ghost" id="merge-duplicates">merge duplicates</button>
+              <button type="button" class="btn-ghost" id="reset-site">reset to site data</button>
+            </div>
+          </div>
+          <p class="panel-help">
+            Editor rows are saved with <code>source: "manual"</code> and <code>sample: false</code>.
+            The daily importer preserves manual rows for both <code>want</code> and <code>been</code>,
+            deduped by normalised name + city, while imported rows keep updating first/last visit.
+          </p>
+          <div id="places-list" class="places-list"></div>
+        </section>
+      </div>
+
+      <script type="application/json" id="site-food-data" set:html={JSON.stringify(foodData).replace(/</g, '\\u003c')}></script>
+      <script>
+        import { initFoodEditor } from '../../scripts/food-editor.mjs';
+
+        const node = document.getElementById('site-food-data');
+        let baseData = { places: [] };
+        try {
+          baseData = JSON.parse(node?.textContent || '{}');
+        } catch {
+          baseData = { places: [] };
+        }
+        initFoodEditor(baseData);
+      </script>
+    </main>
+  </body>
+</html>
