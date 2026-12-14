@@ -2,9 +2,10 @@
  * food-editor.mjs — local-only browser editor for the public food list.
  *
  * Everything here runs client-side: base data comes from the public
- * `src/data/food.json` embedded in the page, review CSV is parsed from a local
- * file, edits live in localStorage, and exports are generated as Blobs. There
- * are no fetches, uploads, analytics or third-party requests.
+ * `src/data/food.json` embedded in the page, the preloaded unresolved items come
+ * from `src/data/food-review.json`, edits live in localStorage, and exports are
+ * generated as Blobs. There are no uploads, analytics, backend calls or
+ * third-party requests.
  */
 
 export const STORAGE_KEY = 'matheesan-food-editor-v1';
@@ -22,9 +23,10 @@ export const slugify = (text) =>
     .slice(0, 64);
 
 export const dedupeKey = (name, city) =>
-  `${String(name ?? '').toLowerCase().replace(/[^a-z0-9]/g, '')}|${String(city ?? '')
+  `${String(name ?? '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')}|${String(city ?? '')
+    .normalize('NFKC')
     .toLowerCase()
-    .replace(/[^a-z0-9]/g, '')}`;
+    .replace(/[^\p{L}\p{N}]+/gu, '')}`;
 
 export const month = (raw) => {
   if (!raw) return null;
@@ -108,6 +110,62 @@ export function normalizePlaces(rawPlaces) {
   });
 }
 
+const normalisePhotoCount = (raw) => {
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : 1;
+};
+
+const hashText = (text) => {
+  let hash = 5381;
+  for (let index = 0; index < text.length; index += 1) {
+    hash = ((hash << 5) + hash + text.charCodeAt(index)) >>> 0;
+  }
+  return hash.toString(36);
+};
+
+const publicKind = (kind) => (kind === 'no-venue' || kind === 'geocode-failed' ? 'no-venue' : 'no-gps');
+
+const normaliseThumbs = (thumbs) =>
+  (Array.isArray(thumbs) ? thumbs : [])
+    .map((entry) => String(entry ?? '').trim())
+    .filter((entry) => /^\/food-review\/[A-Za-z0-9._-]+$/.test(entry));
+
+export const normalizeReviewRow = (raw, fallbackId = 'review') => {
+  const kind = publicKind(String(raw?.kind ?? 'no-gps'));
+  const date = String(raw?.date ?? '').trim();
+  const photos = normalisePhotoCount(raw?.photos);
+  const city = String(raw?.city ?? '').trim();
+  const reason = String(raw?.reason ?? '').trim();
+  const row = {
+    id: String(raw?.id || fallbackId),
+    kind,
+    date,
+    photos,
+    city,
+    reason,
+    thumbs: normaliseThumbs(raw?.thumbs),
+    convertedPlaceId: raw?.convertedPlaceId ? String(raw.convertedPlaceId) : null,
+  };
+  return row;
+};
+
+export const normalizeReviewRows = (rawRows) => {
+  const used = new Set();
+  return (Array.isArray(rawRows) ? rawRows : []).map((raw, index) => {
+    const row = normalizeReviewRow(raw, `review-${index + 1}`);
+    const base = row.id;
+    let id = base;
+    let suffix = 2;
+    while (used.has(id)) {
+      id = `${base}-${suffix}`;
+      suffix += 1;
+    }
+    row.id = id;
+    used.add(id);
+    return row;
+  });
+};
+
 export const parseCsv = (text) => {
   const source = String(text ?? '').replace(/^\uFEFF/, '');
   const rows = [];
@@ -150,14 +208,6 @@ export const parseCsv = (text) => {
   return rows.filter((entry) => entry.some((cell) => String(cell).trim() !== ''));
 };
 
-const hashText = (text) => {
-  let hash = 5381;
-  for (let index = 0; index < text.length; index += 1) {
-    hash = ((hash << 5) + hash + text.charCodeAt(index)) >>> 0;
-  }
-  return hash.toString(36);
-};
-
 export function parseReviewCsv(text) {
   const grid = parseCsv(text);
   if (grid.length < 2) throw new Error('That CSV is empty or has no data rows.');
@@ -171,50 +221,39 @@ export function parseReviewCsv(text) {
     return index >= 0 ? String(row[index] ?? '').trim() : '';
   };
 
+  const usedIds = new Set();
   const rows = [];
   for (let index = 1; index < grid.length; index += 1) {
     const gridRow = grid[index];
-    const kind = value(gridRow, 'kind');
+    const kind = publicKind(value(gridRow, 'kind'));
     const date = value(gridRow, 'date');
     if (!kind && !date) continue;
     const city = value(gridRow, 'city');
     const lat = value(gridRow, 'lat');
     const lon = value(gridRow, 'lon');
     const reason = value(gridRow, 'reason');
-    const id = `review-${index}-${hashText([kind, date, city, lat, lon, reason].join('|'))}`;
+    const baseId = `review-${hashText([value(gridRow, 'kind'), date, city, lat, lon, reason].join('|'))}`;
+    let id = baseId;
+    let suffix = 2;
+    while (usedIds.has(id)) {
+      id = `${baseId}-${suffix}`;
+      suffix += 1;
+    }
+    usedIds.add(id);
     rows.push({
       id,
       kind,
       date,
-      photos: value(gridRow, 'photos') || '1',
+      photos: normalisePhotoCount(value(gridRow, 'photos')),
       city,
-      lat,
-      lon,
       reason,
-      timeline_source: value(gridRow, 'timeline_source'),
-      place_id: value(gridRow, 'place_id'),
-      semantic_type: value(gridRow, 'semantic_type'),
+      thumbs: [],
       convertedPlaceId: null,
     });
   }
   if (!rows.length) throw new Error('No review rows were found in that CSV.');
   return rows;
 }
-
-const normalizeStoredReviewRow = (row, index) => ({
-  id: String(row?.id || `review-${index + 1}`),
-  kind: String(row?.kind ?? ''),
-  date: String(row?.date ?? ''),
-  photos: String(row?.photos ?? '1'),
-  city: String(row?.city ?? ''),
-  lat: String(row?.lat ?? ''),
-  lon: String(row?.lon ?? ''),
-  reason: String(row?.reason ?? ''),
-  timeline_source: String(row?.timeline_source ?? ''),
-  place_id: String(row?.place_id ?? ''),
-  semantic_type: String(row?.semantic_type ?? ''),
-  convertedPlaceId: row?.convertedPlaceId ? String(row.convertedPlaceId) : null,
-});
 
 export function draftFromReviewRow(row) {
   const visitMonth = month(row?.date) ?? '';
@@ -353,13 +392,16 @@ export function buildWantCsv(places) {
   return [header.join(','), ...rows.map((row) => header.map((key) => csvCell(row[key])).join(','))].join('\n') + '\n';
 }
 
-export function initFoodEditor(baseData) {
+export function initFoodEditor(baseData, baseReviewData = []) {
   const $ = (id) => document.getElementById(id);
   const basePlaces = normalizePlaces(baseData?.places ?? []);
+  const rawBaseReview = Array.isArray(baseReviewData) ? baseReviewData : (baseReviewData?.rows ?? []);
+  const baseReviewRows = normalizeReviewRows(rawBaseReview);
   const state = {
     places: [],
     reviewRows: [],
     reviewFileName: '',
+    reviewSource: 'preloaded',
     generatedFrom: baseData?.generatedFrom || 'immich',
     editingId: null,
     draftReviewRowId: null,
@@ -384,10 +426,11 @@ export function initFoodEditor(baseData) {
       localStorage.setItem(
         STORAGE_KEY,
         JSON.stringify({
-          version: 1,
+          version: 2,
           places: state.places,
           reviewRows: state.reviewRows,
           reviewFileName: state.reviewFileName,
+          reviewSource: state.reviewSource,
           generatedFrom: state.generatedFrom,
           savedAt: new Date().toISOString(),
         }),
@@ -407,11 +450,41 @@ export function initFoodEditor(baseData) {
     }
     if (saved && Array.isArray(saved.places)) {
       state.places = normalizePlaces(saved.places);
-      state.reviewRows = (Array.isArray(saved.reviewRows) ? saved.reviewRows : []).map(normalizeStoredReviewRow);
-      state.reviewFileName = typeof saved.reviewFileName === 'string' ? saved.reviewFileName : '';
+      const savedReview = normalizeReviewRows(Array.isArray(saved.reviewRows) ? saved.reviewRows : []);
       state.generatedFrom = saved.generatedFrom || state.generatedFrom;
+      state.reviewSource = saved.reviewSource === 'csv' ? 'csv' : 'preloaded';
+      if (state.reviewSource === 'csv') {
+        state.reviewRows = savedReview;
+        state.reviewFileName = typeof saved.reviewFileName === 'string' ? saved.reviewFileName : '';
+      } else {
+        // Keep edits/conversions from this browser, refresh metadata and thumbs from
+        // the embedded public feed, and add any newly published unresolved rows.
+        const baseById = new Map(baseReviewRows.map((row) => [row.id, row]));
+        const seen = new Set();
+        const merged = [];
+        for (const row of savedReview) {
+          const base = baseById.get(row.id);
+          merged.push(base ? { ...base, convertedPlaceId: row.convertedPlaceId } : row);
+          seen.add(row.id);
+        }
+        for (const base of baseReviewRows) {
+          if (!seen.has(base.id)) merged.push({ ...base });
+        }
+        state.reviewRows = merged;
+        state.reviewFileName = '';
+      }
     } else {
       state.places = normalizePlaces(basePlaces);
+      state.reviewRows = baseReviewRows.map((row) => ({ ...row }));
+      state.reviewSource = 'preloaded';
+    }
+
+    // A saved place keeps its source review row resolved even if the flag was lost.
+    const placeIds = new Set(state.places.map((place) => place.id));
+    for (const place of state.places) {
+      if (!place.reviewRowId || !placeIds.has(place.id)) continue;
+      const row = state.reviewRows.find((entry) => entry.id === place.reviewRowId);
+      if (row && !row.convertedPlaceId) row.convertedPlaceId = place.id;
     }
   };
 
@@ -421,20 +494,25 @@ export function initFoodEditor(baseData) {
     if (row) row.convertedPlaceId = placeId;
   };
 
+  const unresolvedRows = () => {
+    const placeIds = new Set(state.places.map((place) => place.id));
+    return state.reviewRows.filter((row) => !(row.convertedPlaceId && placeIds.has(row.convertedPlaceId)));
+  };
+
   const renderStats = () => {
     const node = $('editor-stats');
     if (!node) return;
     const been = state.places.filter((place) => place.status === 'been').length;
     const want = state.places.filter((place) => place.status === 'want').length;
     const manual = state.places.filter((place) => place.source !== 'immich').length;
-    const placeIds = new Set(state.places.map((place) => place.id));
-    const converted = state.reviewRows.filter((row) => row.convertedPlaceId && placeIds.has(row.convertedPlaceId)).length;
+    const unresolved = unresolvedRows().length;
+    const resolved = state.reviewRows.length - unresolved;
     node.innerHTML = `
       <span class="stat"><strong>${been}</strong> been</span>
       <span class="stat"><strong>${want}</strong> want</span>
       <span class="stat"><strong>${manual}</strong> manual</span>
-      <span class="stat"><strong>${state.reviewRows.length}</strong> review rows</span>
-      <span class="stat"><strong>${converted}</strong> added from review</span>
+      <span class="stat"><strong>${unresolved}</strong> unresolved</span>
+      <span class="stat"><strong>${resolved}</strong> resolved</span>
     `;
   };
 
@@ -449,7 +527,8 @@ export function initFoodEditor(baseData) {
     const node = $('places-list');
     if (!node) return;
     if (!state.places.length) {
-      node.innerHTML = '<p class="editor-empty">No places yet. Add one manually or upload <code>food-review.csv</code>.</p>';
+      node.innerHTML =
+        '<p class="editor-empty">No places yet. Use a card above to add one, or click <strong>reset to new place</strong> to add a place manually.</p>';
       return;
     }
     const sorted = [...state.places].sort(sortPlacesForExport);
@@ -480,47 +559,56 @@ export function initFoodEditor(baseData) {
   const renderReview = () => {
     const node = $('review-list');
     if (!node) return;
+    const rows = unresolvedRows();
+    const allCount = state.reviewRows.length;
+    const resolvedCount = allCount - rows.length;
     const info = $('review-file-info');
     if (info) {
-      info.textContent = state.reviewRows.length
-        ? `${state.reviewRows.length} row${state.reviewRows.length === 1 ? '' : 's'}${state.reviewFileName ? ` from ${state.reviewFileName}` : ''}.`
-        : 'No review CSV loaded.';
+      const sourceLabel =
+        state.reviewSource === 'csv'
+          ? `private CSV${state.reviewFileName ? ` (${state.reviewFileName})` : ''}`
+          : 'public food-review.json';
+      info.textContent = allCount
+        ? `${rows.length} unresolved · ${resolvedCount} resolved · source: ${sourceLabel}`
+        : 'No unresolved items loaded.';
     }
-    if (!state.reviewRows.length) {
+    if (!rows.length) {
       node.innerHTML =
-        '<p class="editor-empty">Upload the private <code>food-review.csv</code> to see its rows here. It is parsed locally and never sent anywhere.</p>';
+        '<p class="editor-empty">No unresolved items left. Add another place manually below, or click <strong>restore preloaded</strong> to bring the original list back.</p>';
       return;
     }
-    const rows = state.reviewRows
+    node.innerHTML = rows
       .map((row) => {
-        const converted = row.convertedPlaceId
-          ? state.places.find((place) => place.id === row.convertedPlaceId) || null
-          : null;
-        const action = converted
-          ? `<span class="badge badge-ok">added</span>
-             <button type="button" class="btn-ghost btn-small" data-action="edit" data-id="${escapeHtml(converted.id)}">edit place</button>`
-          : `<button type="button" class="btn-ghost btn-small" data-action="use-review" data-review-id="${escapeHtml(row.id)}">use as place</button>`;
-        const extra = [row.timeline_source, row.semantic_type].filter(Boolean).join(' · ');
+        const kindLabel = row.kind === 'no-venue' ? 'no venue' : 'no GPS';
+        const kindClass = row.kind === 'no-venue' ? 'venue' : 'gps';
+        const cityLabel = row.city ? `near ${row.city}` : 'city unknown — fill it in';
+        const photoLabel = `${row.photos} photo${row.photos === 1 ? '' : 's'}`;
+        const thumbs = row.thumbs.length
+          ? `<div class="review-thumbs">${row.thumbs
+              .map(
+                (src, index) =>
+                  `<img src="${escapeHtml(src)}" alt="Food photo from ${escapeHtml(row.date || 'unknown date')}, ${index + 1}" loading="lazy" decoding="async" />`,
+              )
+              .join('')}</div>`
+          : '<div class="review-thumbs is-empty"><span class="mono">no thumbnail</span></div>';
         return `
-          <tr>
-            <td data-label="date"><span class="mono">${escapeHtml(row.date || '—')}</span></td>
-            <td data-label="kind">${escapeHtml(row.kind || '—')}</td>
-            <td data-label="photos">${escapeHtml(row.photos || '1')}</td>
-            <td data-label="city">${escapeHtml(row.city || '—')}</td>
-            <td data-label="reason">${escapeHtml(row.reason || '—')}${extra ? `<span class="review-extra mono">${escapeHtml(extra)}</span>` : ''}</td>
-            <td data-label="action" class="review-action">${action}</td>
-          </tr>`;
+          <article class="review-card" data-review-id="${escapeHtml(row.id)}">
+            ${thumbs}
+            <div class="review-card-body">
+              <div class="review-card-top">
+                <span class="badge badge-kind badge-kind-${kindClass}">${escapeHtml(kindLabel)}</span>
+                <span class="review-photos mono">${escapeHtml(photoLabel)}</span>
+              </div>
+              <p class="review-date mono">${escapeHtml(row.date || 'date unknown')}</p>
+              <p class="review-city">${escapeHtml(cityLabel)}</p>
+              ${row.reason ? `<p class="review-reason">${escapeHtml(row.reason)}</p>` : ''}
+              <div class="review-actions">
+                <button type="button" class="btn-primary btn-small" data-action="use-review" data-review-id="${escapeHtml(row.id)}">add place</button>
+              </div>
+            </div>
+          </article>`;
       })
       .join('');
-    node.innerHTML = `
-      <div class="table-wrap">
-        <table class="review-table">
-          <thead>
-            <tr><th>date</th><th>kind</th><th>photos</th><th>city</th><th>reason</th><th></th></tr>
-          </thead>
-          <tbody>${rows}</tbody>
-        </table>
-      </div>`;
   };
 
   const renderAll = () => {
@@ -570,8 +658,12 @@ export function initFoodEditor(baseData) {
       state.draftReviewRowId = reviewRow.id;
       fillForm(draftFromReviewRow(reviewRow));
       const title = field('form-title');
-      if (title) title.textContent = 'New place from review row';
-      setFormStatus(`Prefilled from review row ${reviewRow.date || ''}${reviewRow.city ? ` · ${reviewRow.city}` : ''}. Fill in the venue name and save.`);
+      if (title) title.textContent = 'New place from unresolved item';
+      const place = reviewRow.city ? `near ${reviewRow.city}` : 'city unknown';
+      const photoLabel = `${reviewRow.photos} photo${reviewRow.photos === 1 ? '' : 's'}`;
+      setFormStatus(
+        `Prefilled from ${reviewRow.date || 'undated'} · ${photoLabel} · ${place}. Add the restaurant name and any other details, then save.`,
+      );
     } else {
       const title = field('form-title');
       if (title) title.textContent = 'Add a place';
@@ -580,7 +672,7 @@ export function initFoodEditor(baseData) {
     const name = field('place-name');
     if (name) name.focus();
     const panel = field('place-form-panel');
-    if (panel && typeof panel.scrollIntoView === 'function') panel.scrollIntoView({ block: 'start' });
+    if (panel && typeof panel.scrollIntoView === 'function') panel.scrollIntoView({ block: 'start', behavior: 'smooth' });
   };
 
   const startEdit = (placeId) => {
@@ -594,7 +686,7 @@ export function initFoodEditor(baseData) {
     if (title) title.textContent = 'Edit place';
     setStatus(`Editing ${place.name}.`);
     const panel = field('place-form-panel');
-    if (panel && typeof panel.scrollIntoView === 'function') panel.scrollIntoView({ block: 'start' });
+    if (panel && typeof panel.scrollIntoView === 'function') panel.scrollIntoView({ block: 'start', behavior: 'smooth' });
   };
 
   const deletePlace = (placeId) => {
@@ -607,7 +699,8 @@ export function initFoodEditor(baseData) {
     if (state.editingId === placeId) resetForm();
     saveState();
     renderAll();
-    setStatus(`Deleted ${place.name}.`);
+    const back = place.reviewRowId ? ' Its unresolved card is back in the list.' : '';
+    setStatus(`Deleted ${place.name}.${back}`);
   };
 
   const savePlaceFromForm = (event) => {
@@ -718,18 +811,25 @@ export function initFoodEditor(baseData) {
     resetForm();
     saveState();
     renderAll();
-    setStatus('Reset places to the site food.json. Review upload kept.');
+    setStatus('Reset places to the site food.json. Unresolved items kept.');
   };
 
-  const clearReviewUpload = () => {
-    state.reviewRows = [];
+  const restorePreloadedReview = () => {
+    const placeByReviewId = new Map(
+      state.places.filter((place) => place.reviewRowId).map((place) => [place.reviewRowId, place.id]),
+    );
+    state.reviewRows = baseReviewRows.map((row) => ({
+      ...row,
+      convertedPlaceId: placeByReviewId.get(row.id) || null,
+    }));
+    state.reviewSource = 'preloaded';
     state.reviewFileName = '';
     const input = field('review-file-input');
     if (input) input.value = '';
-    if (state.draftReviewRowId) resetForm();
+    if (state.draftReviewRowId && !state.reviewRows.some((row) => row.id === state.draftReviewRowId)) resetForm();
     saveState();
     renderAll();
-    setStatus('Cleared the uploaded review rows.');
+    setStatus(`Restored ${state.reviewRows.length} preloaded unresolved item${state.reviewRows.length === 1 ? '' : 's'}.`);
   };
 
   const handleReviewFile = async (file) => {
@@ -737,7 +837,15 @@ export function initFoodEditor(baseData) {
     try {
       const text = await file.text();
       const rows = parseReviewCsv(text);
+      const placeByReviewId = new Map(
+        state.places.filter((place) => place.reviewRowId).map((place) => [place.reviewRowId, place.id]),
+      );
+      const previous = new Map(state.reviewRows.map((row) => [row.id, row.convertedPlaceId]));
+      for (const row of rows) {
+        row.convertedPlaceId = placeByReviewId.get(row.id) || previous.get(row.id) || null;
+      }
       state.reviewRows = rows;
+      state.reviewSource = 'csv';
       state.reviewFileName = file.name || 'food-review.csv';
       saveState();
       renderAll();
@@ -783,7 +891,8 @@ export function initFoodEditor(baseData) {
   field('add-place')?.addEventListener('click', () => startAdd());
   field('merge-duplicates')?.addEventListener('click', mergeDuplicates);
   field('reset-site')?.addEventListener('click', resetToSiteData);
-  field('clear-review')?.addEventListener('click', clearReviewUpload);
+  field('restore-preloaded')?.addEventListener('click', restorePreloadedReview);
+  field('clear-review')?.addEventListener('click', restorePreloadedReview);
   field('cancel-edit')?.addEventListener('click', () => {
     resetForm();
     setStatus('Edit cancelled.');
@@ -807,12 +916,7 @@ export function initFoodEditor(baseData) {
   field('review-list')?.addEventListener('click', (event) => {
     const button = event.target?.closest?.('button[data-action]');
     if (!button) return;
-    const action = button.dataset.action;
-    if (action === 'edit') {
-      startEdit(button.dataset.id);
-      return;
-    }
-    if (action === 'use-review') {
+    if (button.dataset.action === 'use-review') {
       const row = state.reviewRows.find((entry) => entry.id === button.dataset.reviewId);
       if (row) startAdd(row);
     }

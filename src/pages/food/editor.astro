@@ -2,6 +2,7 @@
 import '../../styles/global.css';
 import '../../styles/food-editor.css';
 import foodData from '../../data/food.json';
+import foodReviewData from '../../data/food-review.json';
 ---
 
 <!doctype html>
@@ -28,16 +29,19 @@ import foodData from '../../data/food.json';
             <span class="editor-private mono">unlisted · noindex</span>
           </div>
           <p class="editor-deck">
-            Turn the private <code>food-review.csv</code> rows into Beli and site metadata, add manual
-            places, and export a public-safe <code>food.json</code>. The format matches what
-            <code>scripts/food-import.mjs</code> writes, and manual rows survive the daily Immich refresh.
+            The unresolved food photos from Immich are already loaded below — no upload needed. Each card
+            has a food photo, date, photo count and city hint. Fill in the restaurant details to turn a card
+            into a place, then export a public-safe <code>food.json</code> plus your private Beli and Google
+            Maps lists.
           </p>
           <div class="editor-privacy">
             <strong class="mono">privacy / local only</strong>
             <p>
-              Everything runs in this browser tab. The review CSV and your edits stay in
-              <code>localStorage</code>; nothing is uploaded, tracked, or fetched from another origin,
-              and the export files are generated locally as Blobs.
+              Food thumbnails and dates come from the public <code>food-review.json</code> (food photos are
+              public on the site). Your addresses, notes and edits stay in this browser's
+              <code>localStorage</code>; nothing is uploaded to a server, and the export files are generated
+              locally as Blobs. Private CSV files, addresses and coordinates stay in the local import folder,
+              never in git.
             </p>
           </div>
           <div id="editor-stats" class="editor-stats" aria-live="polite"></div>
@@ -66,23 +70,34 @@ import foodData from '../../data/food.json';
         <section class="editor-panel" id="review-panel" aria-labelledby="review-title">
           <div class="panel-head">
             <div>
-              <p class="section-label">01 / review</p>
-              <h2 id="review-title">Upload <code>food-review.csv</code></h2>
+              <p class="section-label">01 / unresolved</p>
+              <h2 id="review-title">Unresolved photos</h2>
             </div>
             <div class="panel-actions">
-              <label class="btn-primary file-button" for="review-file-input">choose CSV</label>
-              <input id="review-file-input" class="sr-only" type="file" accept=".csv,text/csv" />
-              <button type="button" class="btn-ghost" id="clear-review">clear review upload</button>
+              <button type="button" class="btn-ghost" id="restore-preloaded">restore preloaded</button>
             </div>
           </div>
           <p class="panel-help">
-            Load the private <code>food-review.csv</code> from the importer. It is parsed locally
-            (<code>kind</code>, <code>date</code>, <code>photos</code>, <code>city</code>,
-            <code>lat</code>, <code>lon</code>, <code>reason</code>, plus Timeline columns when present).
-            Use a row to prefill the place form below.
+            Click <strong>add place</strong> on a card to load its date, photo count and city hint into the
+            form below. Save the restaurant details and the card leaves this list and joins your places.
+            Resolved items are remembered in this browser.
           </p>
-          <p id="review-file-info" class="mono panel-info"></p>
-          <div id="review-list" class="review-list"></div>
+          <p id="review-file-info" class="mono panel-info" aria-live="polite"></p>
+          <div id="review-list" class="review-grid"></div>
+
+          <details class="editor-advanced">
+            <summary>Advanced: load a private review CSV instead</summary>
+            <p class="panel-help">
+              Optional. If you have the importer's private <code>food-review.csv</code> (with reasons and
+              Timeline metadata), you can load it here to replace the preloaded public list. Everything is
+              still parsed locally; nothing is uploaded.
+            </p>
+            <div class="panel-actions">
+              <label class="btn-ghost file-button" for="review-file-input">choose review CSV</label>
+              <input id="review-file-input" class="sr-only" type="file" accept=".csv,text/csv" />
+              <button type="button" class="btn-ghost" id="clear-review">restore preloaded list</button>
+            </div>
+          </details>
         </section>
 
         <section class="editor-panel" id="place-form-panel" aria-labelledby="form-title">
@@ -168,17 +183,24 @@ import foodData from '../../data/food.json';
       </div>
 
       <script type="application/json" id="site-food-data" set:html={JSON.stringify(foodData).replace(/</g, '\\u003c')}></script>
+      <script type="application/json" id="site-food-review-data" set:html={JSON.stringify(foodReviewData).replace(/</g, '\\u003c')}></script>
       <script>
         import { initFoodEditor } from '../../scripts/food-editor.mjs';
 
-        const node = document.getElementById('site-food-data');
-        let baseData = { places: [] };
-        try {
-          baseData = JSON.parse(node?.textContent || '{}');
-        } catch {
-          baseData = { places: [] };
-        }
-        initFoodEditor(baseData);
+        const readEmbedded = (id, fallback) => {
+          const node = document.getElementById(id);
+          if (!node) return fallback;
+          try {
+            const parsed = JSON.parse(node.textContent || 'null');
+            return parsed ?? fallback;
+          } catch {
+            return fallback;
+          }
+        };
+        initFoodEditor(
+          readEmbedded('site-food-data', { places: [] }),
+          readEmbedded('site-food-review-data', []),
+        );
       </script>
     </main>
   </body>

@@ -12,7 +12,8 @@
     "indexnow": "node scripts/indexnow.mjs",
     "food:import": "node scripts/food-import.mjs",
     "food:refresh": "bash scripts/food-refresh.sh",
-    "deploy": "astro build && gh-pages -d dist -b gh-pages"
+    "deploy": "astro build && gh-pages -d dist -b gh-pages",
+    "food:preload": "node scripts/food-review-preload.mjs"
   },
   "dependencies": {
     "astro": "^6.0.8"
