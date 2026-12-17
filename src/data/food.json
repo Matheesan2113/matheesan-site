@@ -1,8 +1,21 @@
 {
   "schema": 1,
-  "updated": "2026-12-16",
+  "updated": "2026-12-17",
   "generatedFrom": "immich",
   "places": [
+    {
+      "id": "almond-butterfly-toronto",
+      "name": "Almond Butterfly",
+      "city": "Toronto",
+      "area": "Trinity-Bellwoods",
+      "cuisine": null,
+      "status": "been",
+      "firstVisit": "2026-12",
+      "lastVisit": "2026-12",
+      "note": null,
+      "link": null,
+      "source": "immich"
+    },
     {
       "id": "jin-ok-hwa-original-chicken-restaurant",
       "name": "Jin Ok-Hwa Original Chicken Restaurant",
@@ -343,7 +356,7 @@
     }
   ],
   "review": {
-    "photosWithoutGps": 940,
+    "photosWithoutGps": 939,
     "photosWithoutVenue": 22
   }
 }
