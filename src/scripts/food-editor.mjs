@@ -4,9 +4,24 @@
  * Everything here runs client-side: base data comes from the public
  * `src/data/food.json`, `src/data/food-review.json` and `src/data/food-places.json`
  * embedded in the page, edits/discards live in localStorage, and exports are
- * generated as Blobs. There are no uploads, analytics, backend calls or
- * third-party requests.
+ * generated as Blobs. There are no uploads, analytics or third-party browser
+ * requests; the optional Find restaurant lookup calls only the site's own
+ * server-side proxy (food-api/), which keeps the Google Places key private.
  */
+
+import {
+  buildLookupRequest,
+  fetchLookup,
+  formatCoordinates,
+  loadRecentLookups,
+  normalizeSearchText,
+  parseCoordinates,
+  rememberRecentLookup,
+  resolveLookupEndpoint,
+  saveRecentLookups,
+  searchRecentLookups,
+  searchRegisteredPlaces,
+} from './food-lookup.mjs';
 
 export const STORAGE_KEY = 'matheesan-food-editor-v1';
 
@@ -97,6 +112,20 @@ export function normalizePlace(raw, fallbackId = 'place') {
     address: String(raw?.address ?? '').trim() || null,
   };
   if (raw?.reviewRowId) place.reviewRowId = String(raw.reviewRowId);
+  const googlePlaceId = String(raw?.googlePlaceId ?? raw?.placeId ?? '').trim();
+  if (googlePlaceId) place.googlePlaceId = googlePlaceId;
+  const rawLat = raw?.lat;
+  const rawLon = raw?.lon;
+  if (rawLat !== null && rawLat !== undefined && rawLat !== '' && rawLon !== null && rawLon !== undefined && rawLon !== '') {
+    const lat = Number(rawLat);
+    const lon = Number(rawLon);
+    if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+      place.lat = lat;
+      place.lon = lon;
+    }
+  }
+  const lookupSource = String(raw?.lookupSource ?? '').trim();
+  if (lookupSource) place.lookupSource = lookupSource;
   return place;
 }
 
@@ -224,6 +253,16 @@ export const normalizeReviewRow = (raw, fallbackId = 'review') => {
     thumbs: normaliseReviewThumbs(raw?.thumbs),
     convertedPlaceId: raw?.convertedPlaceId ? String(raw.convertedPlaceId) : null,
   };
+  const rawLat = raw?.lat;
+  const rawLon = raw?.lon;
+  if (rawLat !== null && rawLat !== undefined && rawLat !== '' && rawLon !== null && rawLon !== undefined && rawLon !== '') {
+    const lat = Number(rawLat);
+    const lon = Number(rawLon);
+    if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+      row.lat = lat;
+      row.lon = lon;
+    }
+  }
   return row;
 };
 
@@ -309,6 +348,13 @@ export function parseReviewCsv(text) {
     const city = value(gridRow, 'city');
     const lat = value(gridRow, 'lat');
     const lon = value(gridRow, 'lon');
+    const latNumber = lat === '' ? null : Number(lat);
+    const lonNumber = lon === '' ? null : Number(lon);
+    const hasCoords =
+      Number.isFinite(latNumber) &&
+      Number.isFinite(lonNumber) &&
+      Math.abs(latNumber) <= 90 &&
+      Math.abs(lonNumber) <= 180;
     const reason = value(gridRow, 'reason');
     const baseId = `review-${hashText([value(gridRow, 'kind'), date, city, lat, lon, reason].join('|'))}`;
     let id = baseId;
@@ -328,6 +374,7 @@ export function parseReviewCsv(text) {
       source: 'immich',
       thumbs: [],
       convertedPlaceId: null,
+      ...(hasCoords ? { lat: latNumber, lon: lonNumber } : {}),
     });
   }
   if (!rows.length) throw new Error('No review rows were found in that CSV.');
@@ -370,6 +417,12 @@ export function mergePlaceRecords(primary, incoming) {
 
   merged.sample = Boolean(first.sample && second.sample);
   if (!merged.reviewRowId && second.reviewRowId) merged.reviewRowId = second.reviewRowId;
+  if (!merged.googlePlaceId && second.googlePlaceId) merged.googlePlaceId = second.googlePlaceId;
+  if ((merged.lat === undefined || merged.lon === undefined) && second.lat !== undefined && second.lon !== undefined) {
+    merged.lat = second.lat;
+    merged.lon = second.lon;
+  }
+  if (!merged.lookupSource && second.lookupSource) merged.lookupSource = second.lookupSource;
   return merged;
 }
 
@@ -566,8 +619,30 @@ export function filterPlaceItems(places, filters) {
   });
 }
 
-export function initFoodEditor(baseData, baseReviewData = [], basePlacesData = []) {
+export function initFoodEditor(baseData, baseReviewData = [], basePlacesData = [], options = {}) {
   const $ = (id) => document.getElementById(id);
+  const getStorage = () => {
+    try {
+      return typeof localStorage !== 'undefined' ? localStorage : null;
+    } catch {
+      return null;
+    }
+  };
+  const readLookupEndpoint = () => {
+    if (typeof options.lookupEndpoint === 'string') return options.lookupEndpoint;
+    try {
+      const node = $('site-food-lookup-data');
+      if (!node) return '';
+      return JSON.parse(node.textContent || '{}')?.endpoint || '';
+    } catch {
+      return '';
+    }
+  };
+  const lookupEndpoint = resolveLookupEndpoint(
+    readLookupEndpoint(),
+    typeof window !== 'undefined' ? window.location : null,
+  );
+  const lookupFetch = options.fetchImpl || (typeof fetch === 'function' ? fetch.bind(globalThis) : null);
   const basePlaces = normalizePlaces(baseData?.places ?? []);
   const rawBaseReview = Array.isArray(baseReviewData) ? baseReviewData : (baseReviewData?.rows ?? []);
   const baseReviewRows = normalizeReviewRows(rawBaseReview);
@@ -581,10 +656,25 @@ export function initFoodEditor(baseData, baseReviewData = [], basePlacesData = [
     generatedFrom: baseData?.generatedFrom || 'immich',
     editingId: null,
     draftReviewRowId: null,
+    lookupPick: null,
+    draftCoords: null,
     tab: 'unresolved',
     selected: new Set(),
     lastSelectedKey: null,
     discard: { assetIds: new Set(), rows: new Set() },
+    recentLookups: loadRecentLookups(getStorage()),
+    lookup: {
+      loading: false,
+      error: false,
+      status: '',
+      notice: '',
+      source: '',
+      cached: false,
+      results: [],
+      displayed: [],
+      requestSeq: 0,
+      debounceId: null,
+    },
     filters: {
       search: '',
       kind: 'all',
@@ -909,6 +999,10 @@ export function initFoodEditor(baseData, baseReviewData = [], basePlacesData = [
     if (datalist) {
       datalist.innerHTML = sorted.map((city) => `<option value="${escapeHtml(city)}"></option>`).join('');
     }
+    const lookupDatalist = $('lookup-city-options');
+    if (lookupDatalist) {
+      lookupDatalist.innerHTML = sorted.map((city) => `<option value="${escapeHtml(city)}"></option>`).join('');
+    }
   };
 
   const checkboxHtml = (key, label) => {
@@ -974,6 +1068,7 @@ export function initFoodEditor(baseData, baseReviewData = [], basePlacesData = [
           ${row.reason ? `<p class="review-reason">${escapeHtml(row.reason)}</p>` : ''}
           <div class="review-actions">
             <button type="button" class="btn-primary btn-small" data-action="use-review" data-review-id="${escapeHtml(row.id)}">add place</button>
+            <button type="button" class="btn-ghost btn-small" data-action="find-review" data-review-id="${escapeHtml(row.id)}">find restaurant</button>
             <button type="button" class="btn-ghost btn-small danger" data-action="discard-review" data-review-id="${escapeHtml(row.id)}" title="Discard as garbage (X)">discard</button>
           </div>
         </div>
@@ -1176,6 +1271,314 @@ export function initFoodEditor(baseData, baseReviewData = [], basePlacesData = [
     node.innerHTML = items.map((item) => renderDiscardedCard(item)).join('') + unknownCard;
   };
 
+  /* ── Restaurant lookup (server-side proxy + local suggestions) ── */
+
+  const lookupSourceLabel = (source) => {
+    switch (source) {
+      case 'google':
+      case 'google-places':
+        return 'Google Places';
+      case 'osm':
+        return 'OpenStreetMap';
+      case 'list':
+        return 'your list';
+      case 'recent':
+        return 'recent';
+      default:
+        return source ? String(source) : 'lookup';
+    }
+  };
+
+  const lookupResultKey = (result) =>
+    result?.placeId
+      ? `id:${result.placeId}`
+      : `n:${normalizeSearchText(result?.name)}|${normalizeSearchText(result?.city)}|${normalizeSearchText(result?.address)}`;
+
+  const isPickedLookupResult = (result) => {
+    const pick = state.lookupPick;
+    if (!pick || !result) return false;
+    if (pick.googlePlaceId && result.placeId && pick.googlePlaceId === result.placeId) return true;
+    if (pick.lat !== null && pick.lon !== null && result.lat !== null && result.lon !== null) {
+      return Math.abs(pick.lat - result.lat) < 1e-6 && Math.abs(pick.lon - result.lon) < 1e-6;
+    }
+    return false;
+  };
+
+  const cancelLookupDebounce = () => {
+    if (state.lookup.debounceId) {
+      clearTimeout(state.lookup.debounceId);
+      state.lookup.debounceId = null;
+    }
+  };
+
+  const renderLookupContext = () => {
+    const node = $('lookup-context');
+    if (!node) return;
+    const bits = [];
+    if (state.editingId) {
+      const place = state.places.find((entry) => entry.id === state.editingId);
+      if (place?.name) bits.push(`editing ${place.name}`);
+    } else if (state.draftReviewRowId) {
+      const row = state.reviewRows.find((entry) => entry.id === state.draftReviewRowId);
+      if (row) bits.push(`card ${row.date || row.id}`);
+    }
+    if (state.draftCoords) bits.push('private card pin loaded');
+    if (state.lookupPick && state.lookupPick.lat !== null && state.lookupPick.lat !== undefined) {
+      bits.push('picked coords kept private');
+    }
+    node.textContent = bits.join(' · ');
+  };
+
+  const renderLookupResults = () => {
+    const container = $('lookup-results');
+    const statusNode = $('lookup-status');
+    const clearRecent = $('lookup-clear-recent');
+    renderLookupContext();
+    if (clearRecent) clearRecent.hidden = state.recentLookups.length === 0;
+    if (statusNode) {
+      statusNode.textContent = state.lookup.status || '';
+      statusNode.classList.toggle('is-error', Boolean(state.lookup.error));
+    }
+    if (!container) return;
+
+    const query = String($('lookup-query')?.value ?? '').trim();
+    const city = String($('lookup-city')?.value ?? '').trim() || String($('place-city')?.value ?? '').trim();
+    const localMatches = searchRegisteredPlaces(activePlaces(), { query, city, limit: 4 });
+    const recentMatches = searchRecentLookups(state.recentLookups, { query, city, limit: 4 });
+    const remoteResults = Array.isArray(state.lookup.results) ? state.lookup.results : [];
+    const seen = new Set();
+    for (const result of [...localMatches, ...recentMatches]) seen.add(lookupResultKey(result));
+    const remoteFiltered = remoteResults.filter((result) => {
+      const key = lookupResultKey(result);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+
+    const displayed = [];
+    const sections = [];
+    const addGroup = (title, items) => {
+      if (!items.length) return;
+      const rows = items
+        .map((result) => {
+          const index = displayed.push(result) - 1;
+          const meta = [];
+          if (result.address) meta.push(result.address);
+          const location = [result.area, result.city].filter(Boolean).join(' · ');
+          if (location) meta.push(location);
+          const cuisineType = [result.cuisine, result.type && result.type !== result.cuisine ? result.type : null]
+            .filter(Boolean)
+            .join(' · ');
+          if (cuisineType) meta.push(cuisineType);
+          const coords = formatCoordinates(result.lat, result.lon);
+          const picked = isPickedLookupResult(result);
+          return `<button type="button" class="lookup-result${picked ? ' is-picked' : ''}" data-action="pick-lookup" data-lookup-index="${index}">
+            <span class="lookup-result-top"><span class="lookup-result-name">${escapeHtml(result.name)}</span><span class="lookup-result-source">${escapeHtml(lookupSourceLabel(result.source))}</span></span>
+            ${meta.length ? `<span class="lookup-result-meta">${escapeHtml(meta.join(' · '))}</span>` : ''}
+            ${coords ? `<span class="lookup-result-coords">${escapeHtml(coords)}</span>` : ''}
+          </button>`;
+        })
+        .join('');
+      sections.push(
+        `<div class="lookup-group"><p class="lookup-group-title">${escapeHtml(title)}</p><div class="lookup-list">${rows}</div></div>`,
+      );
+    };
+
+    addGroup('From your list', localMatches);
+    addGroup('Recent lookups', recentMatches);
+    const remoteTitle =
+      state.lookup.source === 'osm'
+        ? 'OpenStreetMap results'
+        : state.lookup.source === 'google-places'
+          ? 'Google Places results'
+          : 'Lookup results';
+    if (remoteFiltered.length) addGroup(remoteTitle, remoteFiltered);
+
+    let html = '';
+    if (state.lookup.notice) html += `<p class="lookup-notice">${escapeHtml(state.lookup.notice)}</p>`;
+    if (state.lookup.loading) html += '<p class="lookup-empty">Searching…</p>';
+    if (state.lookup.error) html += `<p class="lookup-empty">${escapeHtml(state.lookup.status)}</p>`;
+    if (!state.lookup.loading && !state.lookup.error && !sections.length) {
+      html += `<p class="lookup-empty">${
+        query || city
+          ? 'No local matches yet. Press find restaurant to search Google Places (or OSM fallback).'
+          : 'Type a restaurant name or a city/area, or use browse nearby. Recent lookups and places already in your list appear here too.'
+      }</p>`;
+    }
+    html += sections.join('');
+    container.innerHTML = html;
+    state.lookup.displayed = displayed;
+  };
+
+  const runLookup = async (mode = 'find') => {
+    cancelLookupDebounce();
+    const query = String($('lookup-query')?.value ?? '').trim();
+    const city = String($('lookup-city')?.value ?? '').trim() || String($('place-city')?.value ?? '').trim();
+    const coordsText = String($('lookup-coords')?.value ?? '').trim();
+    if (!query && !city && !coordsText) {
+      state.lookup = {
+        ...state.lookup,
+        loading: false,
+        error: true,
+        status: 'Type a restaurant name or a city/area first.',
+        notice: '',
+        results: [],
+      };
+      renderLookupResults();
+      return;
+    }
+    let coords = null;
+    if (coordsText) {
+      coords = parseCoordinates(coordsText);
+      if (!coords) {
+        state.lookup = {
+          ...state.lookup,
+          loading: false,
+          error: true,
+          status: 'Pin must be two numbers like 10.1234, 20.5678.',
+          notice: '',
+          results: [],
+        };
+        renderLookupResults();
+        return;
+      }
+    }
+    const request = buildLookupRequest({ query, city, ...(coords || {}), mode });
+    const seq = state.lookup.requestSeq + 1;
+    state.lookup = {
+      ...state.lookup,
+      requestSeq: seq,
+      loading: true,
+      error: false,
+      status: 'Searching…',
+      notice: '',
+      source: '',
+      cached: false,
+      results: [],
+    };
+    renderLookupResults();
+    try {
+      const response = await fetchLookup(lookupEndpoint, request, { fetchImpl: lookupFetch });
+      if (seq !== state.lookup.requestSeq) return;
+      const count = response.results.length;
+      const status = response.notice
+        ? `Found ${count} result${count === 1 ? '' : 's'}.`
+        : count
+          ? `${count} result${count === 1 ? '' : 's'}${response.cached ? ' (cached)' : ''}.`
+          : 'No matching restaurants found. Try a shorter name or the city/area.';
+      state.lookup = {
+        ...state.lookup,
+        loading: false,
+        error: false,
+        status,
+        notice: response.notice,
+        source: response.source,
+        cached: response.cached,
+        results: response.results,
+      };
+      renderLookupResults();
+    } catch (error) {
+      if (seq !== state.lookup.requestSeq) return;
+      state.lookup = {
+        ...state.lookup,
+        loading: false,
+        error: true,
+        status: error instanceof Error ? error.message : 'Lookup failed. Try again or type the details manually.',
+        notice: '',
+        source: '',
+        cached: false,
+        results: [],
+      };
+      renderLookupResults();
+    }
+  };
+
+  const scheduleLookup = () => {
+    const query = String($('lookup-query')?.value ?? '').trim();
+    cancelLookupDebounce();
+    state.lookup = {
+      ...state.lookup,
+      requestSeq: state.lookup.requestSeq + 1,
+      loading: false,
+      error: false,
+      status: '',
+      notice: '',
+      source: '',
+      cached: false,
+      results: [],
+    };
+    renderLookupResults();
+    if (query.length >= 2) {
+      state.lookup.debounceId = setTimeout(() => {
+        state.lookup.debounceId = null;
+        runLookup('find');
+      }, 400);
+    }
+  };
+
+  const clearRecentLookups = () => {
+    state.recentLookups = [];
+    saveRecentLookups(getStorage(), []);
+    state.lookup = { ...state.lookup, status: 'Recent lookups cleared.', error: false, notice: '' };
+    renderLookupResults();
+  };
+
+  const pickLookupResult = (result) => {
+    if (!result) return;
+    const set = (id, value) => {
+      const node = $(id);
+      if (node) node.value = value ?? '';
+    };
+    const existingCity = String($('place-city')?.value ?? '').trim();
+    const existingArea = String($('place-area')?.value ?? '').trim();
+    const existingCuisine = String($('place-cuisine')?.value ?? '').trim();
+    set('place-name', result.name);
+    set('place-city', result.city || existingCity);
+    set('place-area', result.area || existingArea);
+    const cuisine =
+      result.cuisine ||
+      (result.type && result.type.toLowerCase() !== 'restaurant' ? result.type : '') ||
+      existingCuisine;
+    set('place-cuisine', cuisine);
+    if (result.address) set('place-address', result.address);
+    state.lookupPick = {
+      googlePlaceId: result.placeId || null,
+      lat: result.lat !== null && result.lat !== undefined ? result.lat : null,
+      lon: result.lon !== null && result.lon !== undefined ? result.lon : null,
+      source: result.source || null,
+    };
+    if (result.source !== 'list') {
+      state.recentLookups = rememberRecentLookup(getStorage(), result);
+    }
+    state.lookup = { ...state.lookup, error: false, loading: false, status: `Selected ${result.name}.` };
+    setFormStatus(`Filled from ${lookupSourceLabel(result.source)}. Confirm the fields and save the place.`);
+    renderLookupResults();
+    setStatus(`Picked ${result.name}${result.city ? ` (${result.city})` : ''}.`);
+  };
+
+  const resetLookupState = () => {
+    cancelLookupDebounce();
+    state.lookupPick = null;
+    state.draftCoords = null;
+    for (const id of ['lookup-query', 'lookup-city', 'lookup-coords']) {
+      const node = $(id);
+      if (node) node.value = '';
+    }
+    state.lookup = {
+      ...state.lookup,
+      requestSeq: state.lookup.requestSeq + 1,
+      loading: false,
+      error: false,
+      status: '',
+      notice: '',
+      source: '',
+      cached: false,
+      results: [],
+      displayed: [],
+    };
+    renderLookupResults();
+  };
+
   const currentShownKeys = () => {
     if (state.tab === 'unresolved') return filteredReviewRows().map((row) => reviewKey(row.id));
     if (state.tab === 'classified') return filteredPlaces().map((place) => placeKey(place.id));
@@ -1263,6 +1666,7 @@ export function initFoodEditor(baseData, baseReviewData = [], basePlacesData = [
     renderDiscarded();
     renderSelectionBar();
     renderLightbox();
+    renderLookupResults();
   };
 
   const clearSelection = () => {
@@ -1284,6 +1688,7 @@ export function initFoodEditor(baseData, baseReviewData = [], basePlacesData = [
     const cancel = field('cancel-edit');
     if (cancel) cancel.hidden = true;
     setFormStatus('');
+    resetLookupState();
   };
 
   const fillForm = (values) => {
@@ -1305,25 +1710,40 @@ export function initFoodEditor(baseData, baseReviewData = [], basePlacesData = [
     if (cancel) cancel.hidden = false;
   };
 
-  const startAdd = (reviewRow = null) => {
+  const startAdd = (reviewRow = null, focusLookup = false) => {
     resetForm();
     if (reviewRow) {
       state.draftReviewRowId = reviewRow.id;
       fillForm(draftFromReviewRow(reviewRow));
+      const hasCoords =
+        Number.isFinite(Number(reviewRow.lat)) &&
+        Number.isFinite(Number(reviewRow.lon)) &&
+        reviewRow.lat !== null &&
+        reviewRow.lat !== undefined &&
+        reviewRow.lat !== '' &&
+        reviewRow.lon !== null &&
+        reviewRow.lon !== undefined &&
+        reviewRow.lon !== '';
+      state.draftCoords = hasCoords ? { lat: Number(reviewRow.lat), lon: Number(reviewRow.lon) } : null;
+      const lookupCity = field('lookup-city');
+      if (lookupCity) lookupCity.value = String(reviewRow.city ?? '').trim();
+      const lookupCoords = field('lookup-coords');
+      if (lookupCoords) lookupCoords.value = state.draftCoords ? formatCoordinates(state.draftCoords.lat, state.draftCoords.lon) : '';
       const title = field('form-title');
       if (title) title.textContent = 'New place from unresolved item';
       const place = reviewRow.city ? `near ${reviewRow.city}` : 'city unknown';
       const photoLabel = `${reviewRow.photos} photo${reviewRow.photos === 1 ? '' : 's'}`;
       setFormStatus(
-        `Prefilled from ${reviewRow.date || 'undated'} · ${photoLabel} · ${place}. Add the restaurant name and any other details, then save.`,
+        `Prefilled from ${reviewRow.date || 'undated'} · ${photoLabel} · ${place}. Use Find restaurant to autofill name, address, city/area and cuisine, then confirm and save.`,
       );
     } else {
       const title = field('form-title');
       if (title) title.textContent = 'Add a place';
       setFormStatus('');
     }
-    const name = field('place-name');
-    if (name) name.focus();
+    renderLookupResults();
+    const focusTarget = focusLookup ? field('lookup-query') : field('place-name');
+    if (focusTarget) focusTarget.focus();
     const panel = field('place-form-panel');
     if (panel && typeof panel.scrollIntoView === 'function') panel.scrollIntoView({ block: 'start', behavior: 'smooth' });
   };
@@ -1335,6 +1755,20 @@ export function initFoodEditor(baseData, baseReviewData = [], basePlacesData = [
     state.editingId = place.id;
     state.draftReviewRowId = place.reviewRowId || null;
     fillForm(place);
+    const lookupCity = field('lookup-city');
+    if (lookupCity) lookupCity.value = [place.area, place.city].filter(Boolean).join(', ');
+    const lookupCoords = field('lookup-coords');
+    if (lookupCoords) lookupCoords.value = formatCoordinates(place.lat, place.lon);
+    state.lookupPick =
+      place.googlePlaceId || (place.lat !== undefined && place.lon !== undefined)
+        ? {
+            googlePlaceId: place.googlePlaceId || null,
+            lat: place.lat !== undefined ? place.lat : null,
+            lon: place.lon !== undefined ? place.lon : null,
+            source: place.lookupSource || null,
+          }
+        : null;
+    renderLookupResults();
     const title = field('form-title');
     if (title) title.textContent = 'Edit place';
     setStatus(`Editing ${place.name}.`);
@@ -1468,6 +1902,10 @@ export function initFoodEditor(baseData, baseReviewData = [], basePlacesData = [
       source: existing ? (existing.source === 'immich' ? 'manual' : existing.source || 'manual') : 'manual',
       sample: false,
       reviewRowId: state.draftReviewRowId || existing?.reviewRowId || null,
+      googlePlaceId: state.lookupPick?.googlePlaceId || existing?.googlePlaceId || null,
+      lat: state.lookupPick?.lat ?? existing?.lat ?? null,
+      lon: state.lookupPick?.lon ?? existing?.lon ?? null,
+      lookupSource: state.lookupPick?.source || existing?.lookupSource || null,
     });
 
     const key = dedupeKey(draft.name, draft.city);
@@ -1871,6 +2309,11 @@ export function initFoodEditor(baseData, baseReviewData = [], basePlacesData = [
       if (row) startAdd(row);
       return;
     }
+    if (action === 'find-review') {
+      const row = state.reviewRows.find((entry) => entry.id === actionNode.dataset.reviewId);
+      if (row) startAdd(row, true);
+      return;
+    }
     if (action === 'edit') {
       startEdit(actionNode.dataset.id);
       return;
@@ -1998,6 +2441,30 @@ export function initFoodEditor(baseData, baseReviewData = [], basePlacesData = [
     setStatus('Edit cancelled.');
   });
   field('place-form')?.addEventListener('submit', savePlaceFromForm);
+  field('lookup-search')?.addEventListener('click', () => runLookup('find'));
+  field('lookup-nearby')?.addEventListener('click', () => runLookup('nearby'));
+  field('lookup-clear-recent')?.addEventListener('click', clearRecentLookups);
+  field('lookup-results')?.addEventListener('click', (event) => {
+    const node = event.target?.closest?.('[data-action="pick-lookup"]');
+    if (!node) return;
+    const index = Number(node.dataset.lookupIndex);
+    const result = state.lookup.displayed[index];
+    if (result) pickLookupResult(result);
+  });
+  for (const id of ['lookup-query', 'lookup-city', 'lookup-coords']) {
+    const node = field(id);
+    if (!node) continue;
+    node.addEventListener('input', scheduleLookup);
+    node.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        runLookup('find');
+      }
+    });
+  }
+  field('place-city')?.addEventListener('input', () => {
+    if (!String(field('lookup-city')?.value ?? '').trim()) renderLookupResults();
+  });
   field('review-file-input')?.addEventListener('change', (event) => {
     const input = event.currentTarget;
     handleReviewFile(input?.files?.[0]);

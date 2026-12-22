@@ -35,7 +35,10 @@ contact form, and testing against Google Fonts, Cloudflare Turnstile, AWS or any
 - **Lab page is capability-only.** It deliberately omits hosts, addresses, ports, software versions,
   hardware, storage sizes and the service map.
 - **No secrets in the static build.** Runtime configuration contains only public OIDC client IDs,
-  Turnstile site keys and function URLs.
+  Turnstile site keys, function URLs and the public restaurant lookup endpoint
+  (`https://food-api.matheesan.ca/lookup`). The Google Places key lives only in the server-side
+  `food-api` container env; the proxy restricts CORS to `matheesan.ca` + localhost, rate-limits,
+  caches and caps Places calls.
 - **Security contact published** at `/.well-known/security.txt`.
 - **Repository controls:** GitHub private vulnerability reporting is enabled, along with Dependabot
   alerts, automated security updates, secret scanning and push protection.
@@ -63,7 +66,7 @@ Referrer-Policy: strict-origin-when-cross-origin
 Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=()
 Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Resource-Policy: same-origin
-Content-Security-Policy: default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com; script-src-attr 'none'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://*.lambda-url.ca-central-1.on.aws https://auth.matheesan.ca https://s3.ca-central-1.amazonaws.com https://*.s3.ca-central-1.amazonaws.com https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; form-action 'self'; upgrade-insecure-requests
+Content-Security-Policy: default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com; script-src-attr 'none'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://*.lambda-url.ca-central-1.on.aws https://auth.matheesan.ca https://s3.ca-central-1.amazonaws.com https://*.s3.ca-central-1.amazonaws.com https://challenges.cloudflare.com https://food-api.matheesan.ca; frame-src https://challenges.cloudflare.com; form-action 'self'; upgrade-insecure-requests
 ```
 
 Add `includeSubDomains; preload` to HSTS only after every subdomain is HTTPS-only and you have

@@ -27,7 +27,7 @@ const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
 
 let editorSeq = 0;
 
-async function createEditor(storage = null) {
+async function createEditor(storage = null, initOptions = {}) {
   editorSeq += 1;
   const dom = new JSDOM(EDITOR_HTML, {
     url: 'https://matheesan.ca/food/editor/',
@@ -80,7 +80,7 @@ async function createEditor(storage = null) {
 
   const moduleUrl = `${pathToFileURL(SCRIPT_PATH).href}?test=${editorSeq}-${Date.now()}`;
   const mod = await import(moduleUrl);
-  mod.initFoodEditor(data.food, data.review, data.places);
+  mod.initFoodEditor(data.food, data.review, data.places, initOptions);
 
   const doc = window.document;
   const readDownload = async (filename) => {
@@ -166,8 +166,9 @@ await test('classified tab shows food.json places with Immich place thumbnails',
   const ed = await createEditor();
   try {
     const { doc, data } = ed;
-    assert.equal(data.food.places.length, 26);
-    assert.equal(doc.getElementById('tab-count-classified').textContent, '26');
+    const baseCount = data.food.places.length;
+    assert.ok(baseCount >= 1, 'expected classified places in food.json');
+    assert.equal(doc.getElementById('tab-count-classified').textContent, String(baseCount));
     assert.equal(doc.getElementById('tab-count-unresolved').textContent, String(data.review.length));
     assert.equal(doc.getElementById('tab-count-discarded').textContent, '0');
     assert.equal(doc.getElementById('unresolved-view').hidden, false);
@@ -179,14 +180,14 @@ await test('classified tab shows food.json places with Immich place thumbnails',
     assert.equal(doc.getElementById('tab-classified').getAttribute('aria-selected'), 'true');
 
     const placeCards = cards(ed, '#places-list .place-card');
-    assert.equal(placeCards.length, 26);
+    assert.equal(placeCards.length, baseCount);
     const thumbSrcs = cards(ed, '#places-list .thumb-open img').map((img) => img.getAttribute('src'));
-    assert.ok(thumbSrcs.length >= 26, 'every classified place should have at least one thumbnail');
+    assert.ok(thumbSrcs.length >= baseCount, 'every classified place should have at least one thumbnail');
     for (const src of thumbSrcs) {
       assert.match(src, /^\/food-places\/[A-Za-z0-9._-]+-[a-f0-9]{12}\.jpg$/);
     }
     assert.ok(placeCards.some((card) => card.querySelectorAll('.thumb-open').length > 1), 'some places should show multiple thumbs');
-    ensure(doc.getElementById('editor-stats').textContent.includes('26 filled'), 'stats should show filled count');
+    ensure(doc.getElementById('editor-stats').textContent.includes(`${baseCount} filled`), 'stats should show filled count');
 
     // Public place feed shape: no addresses/coords/placeIds/raw asset IDs.
     const forbidden = ['address', 'lat', 'lon', 'latitude', 'longitude', 'placeId', 'placeIds', 'assetIds', 'key'];
@@ -208,6 +209,7 @@ await test('filters and sort apply to both unresolved and classified tabs', asyn
   const ed = await createEditor();
   try {
     const { doc, data } = ed;
+    const baseCount = data.food.places.length;
     const totalUnresolved = data.review.length;
     const overlapCity = [...new Set(data.review.map((row) => row.city).filter(Boolean))].find((city) =>
       data.food.places.some((place) => place.city === city),
@@ -244,17 +246,17 @@ await test('filters and sort apply to both unresolved and classified tabs', asyn
     assert.ok(classifiedCityCards.length > 0);
     ensure(classifiedCityCards.every((card) => card.dataset.city === overlapCity), 'classified city filter');
     ed.click('#filter-reset');
-    assert.equal(cards(ed, '#places-list .place-card').length, 26);
+    assert.equal(cards(ed, '#places-list .place-card').length, baseCount);
 
     // Source + status filters on classified; source also on unresolved.
     await ed.setControl('filter-source', 'manual');
     assert.equal(cards(ed, '#places-list .place-card').length, 0, 'no manual places in base data');
     await ed.setControl('filter-source', 'immich');
-    assert.equal(cards(ed, '#places-list .place-card').length, 26);
+    assert.equal(cards(ed, '#places-list .place-card').length, baseCount);
     await ed.setControl('filter-status', 'want');
     assert.equal(cards(ed, '#places-list .place-card').length, 0);
     await ed.setControl('filter-status', 'been');
-    assert.equal(cards(ed, '#places-list .place-card').length, 26);
+    assert.equal(cards(ed, '#places-list .place-card').length, baseCount);
     ed.click('#tab-unresolved');
     await ed.setControl('filter-source', 'immich');
     assert.equal(cards(ed, '#review-list .review-card').length, totalUnresolved);
@@ -306,6 +308,7 @@ await test('select all shown + shift-range + bulk discard + discarded view resto
   const ed = await createEditor();
   try {
     const { doc, data } = ed;
+    const baseCount = data.food.places.length;
     const firstRow = data.review.find((row) => row.date === '2026-08-26') || data.review[0];
     await ed.setControl('filter-search', firstRow.id, 'input');
     const shown = cards(ed, '#review-list .review-card');
@@ -340,7 +343,7 @@ await test('select all shown + shift-range + bulk discard + discarded view resto
     const thirdCheckbox = placeCards[2].querySelector('input[data-select-key]');
     ed.setCheckbox(firstCheckbox, true);
     ed.setCheckbox(thirdCheckbox, true, true);
-    assert.match(doc.getElementById('selection-count').textContent, /^3 selected of 26 shown$/);
+    assert.match(doc.getElementById('selection-count').textContent, new RegExp(`^3 selected of ${baseCount} shown$`));
     ensure(
       cards(ed, '#places-list .place-card')
         .slice(0, 3)
@@ -358,6 +361,7 @@ await test('bulk actions set city, status and note on classified places', async 
   const ed = await createEditor();
   try {
     const { doc } = ed;
+    const baseCount = ed.data.food.places.length;
     ed.click('#tab-classified');
     const selectPlaceBySearch = async (name) => {
       ed.click('#filter-reset');
@@ -530,6 +534,7 @@ await test('exports respect discards and keep public schema clean', async () => 
   const ed = await createEditor();
   try {
     const { doc } = ed;
+    const baseCount = ed.data.food.places.length;
     ed.click('#tab-classified');
 
     // Make Marathi want + note + city.
@@ -559,7 +564,7 @@ await test('exports respect discards and keep public schema clean', async () => 
 
     ed.click('#export-food');
     const food = JSON.parse(await ed.readDownload('food.json'));
-    assert.equal(food.places.length, 25);
+    assert.equal(food.places.length, baseCount - 1);
     assert.ok(!food.places.some((place) => place.id === 'pizza-hut'), 'discarded place excluded from food.json');
     const marathi = food.places.find((place) => place.name === 'Marathi');
     assert.ok(marathi, 'edited place present');
@@ -594,6 +599,7 @@ await test('quick keys (X discard, Enter edit), reset and advanced CSV upload st
   const ed = await createEditor();
   try {
     const { doc, window, data } = ed;
+    const baseCount = data.food.places.length;
     // X discards a focused card.
     const card = doc.querySelector('#review-list .review-card');
     const rowId = card.dataset.cardId;
@@ -632,7 +638,250 @@ await test('quick keys (X discard, Enter edit), reset and advanced CSV upload st
 
     // Reset to site data restores the 26 classified places.
     ed.click('#reset-site');
-    assert.equal(cards(ed, '#places-list .place-card').length, 26);
+    assert.equal(cards(ed, '#places-list .place-card').length, baseCount);
+  } finally {
+    ed.close();
+  }
+});
+
+await test('find restaurant on an unresolved card autofills, saves private fields and keeps exports clean', async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init, body: JSON.parse(init.body) });
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        source: 'google-places',
+        cached: false,
+        results: [
+          {
+            id: 'ChIJ-lookup-test',
+            source: 'google',
+            name: 'Lookup Test Kitchen',
+            address: '99 Test Street, Scarborough, ON A1B 2C3, Canada',
+            city: 'Toronto',
+            area: 'Scarborough',
+            cuisine: 'Sri Lankan',
+            type: 'Sri Lankan restaurant',
+            lat: 10.123456,
+            lon: 20.654321,
+            placeId: 'ChIJ-lookup-test',
+          },
+        ],
+      }),
+    };
+  };
+  const ed = await createEditor(null, {
+    lookupEndpoint: 'https://food-api.matheesan.ca/lookup',
+    fetchImpl,
+  });
+  try {
+    const { doc, window, data } = ed;
+    const baseCount = data.food.places.length;
+    const totalUnresolved = data.review.length;
+    const markhamCard = cards(ed, '#review-list .review-card').find((card) => card.dataset.city === 'Markham');
+    assert.ok(markhamCard, 'expected an unresolved card with a city hint');
+
+    ed.click(markhamCard.querySelector('button[data-action="find-review"]'));
+    assert.equal(doc.getElementById('form-title').textContent, 'New place from unresolved item');
+    assert.equal(doc.getElementById('lookup-city').value, 'Markham');
+    assert.equal(doc.activeElement?.id, 'lookup-query', 'find restaurant focuses the lookup query');
+
+    const query = doc.getElementById('lookup-query');
+    query.value = 'Lookup Test';
+    query.dispatchEvent(new window.Event('input', { bubbles: true }));
+    ed.click('#lookup-search');
+    await tick(20);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'https://food-api.matheesan.ca/lookup');
+    assert.equal(calls[0].init.method, 'POST');
+    assert.deepEqual(calls[0].body, { query: 'Lookup Test', city: 'Markham', mode: 'find' });
+
+    const results = doc.getElementById('lookup-results');
+    ensure(results.textContent.includes('Lookup Test Kitchen'), 'lookup result name shown');
+    ensure(results.textContent.includes('99 Test Street'), 'lookup result address shown');
+    ensure(results.textContent.includes('Scarborough'), 'lookup result area shown');
+    ensure(results.textContent.includes('Sri Lankan'), 'lookup result cuisine shown');
+    ensure(results.textContent.includes('10.12346, 20.65432'), 'lookup result coordinates shown');
+    const resultButton = doc.querySelector('#lookup-results button[data-action="pick-lookup"]');
+    assert.ok(resultButton, 'expected a clickable lookup result');
+    ed.click(resultButton);
+
+    assert.equal(doc.getElementById('place-name').value, 'Lookup Test Kitchen');
+    assert.equal(doc.getElementById('place-address').value, '99 Test Street, Scarborough, ON A1B 2C3, Canada');
+    assert.equal(doc.getElementById('place-city').value, 'Toronto');
+    assert.equal(doc.getElementById('place-area').value, 'Scarborough');
+    assert.equal(doc.getElementById('place-cuisine').value, 'Sri Lankan');
+    ensure(doc.getElementById('form-status').textContent.includes('Filled from Google Places'), 'form status confirms fill');
+
+    doc.getElementById('place-form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    assert.equal(Number(doc.getElementById('tab-count-unresolved').textContent), totalUnresolved - 1);
+    assert.equal(Number(doc.getElementById('tab-count-classified').textContent), baseCount + 1);
+    const stored = ed.getStoredState();
+    const saved = stored.places.find((place) => place.name === 'Lookup Test Kitchen');
+    assert.ok(saved, 'saved place in localStorage');
+    assert.equal(saved.address, '99 Test Street, Scarborough, ON A1B 2C3, Canada');
+    assert.equal(saved.googlePlaceId, 'ChIJ-lookup-test');
+    assert.equal(saved.lat, 10.123456);
+    assert.equal(saved.lon, 20.654321);
+
+    const recent = JSON.parse(window.localStorage.getItem('matheesan-food-editor-lookups-v1'));
+    assert.equal(recent[0].name, 'Lookup Test Kitchen', 'picked result remembered locally');
+    assert.ok(doc.getElementById('lookup-clear-recent').hidden === false, 'clear recent is available');
+
+    ed.click('#export-food');
+    const food = JSON.parse(await ed.readDownload('food.json'));
+    assert.equal(food.places.length, baseCount + 1);
+    const exported = food.places.find((place) => place.name === 'Lookup Test Kitchen');
+    assert.ok(exported, 'picked place present in food.json');
+    const publicKeys = ['area', 'city', 'cuisine', 'firstVisit', 'id', 'lastVisit', 'link', 'name', 'note', 'sample', 'source', 'status'];
+    assert.deepEqual(Object.keys(exported).sort(), publicKeys, 'food.json public schema');
+    for (const forbidden of ['address', 'lat', 'lon', 'latitude', 'longitude', 'placeId', 'googlePlaceId']) {
+      assert.ok(!(forbidden in exported), `food.json leaked ${forbidden}`);
+    }
+
+    ed.click('#export-beli');
+    const beli = await ed.readDownload('beli-import.csv');
+    ensure(beli.includes('Lookup Test Kitchen') && beli.includes('99 Test Street'), 'Beli CSV keeps the private address');
+    ensure(beli.startsWith('name,address,city,first_visit,last_visit,status,note\n'), 'Beli CSV header unchanged');
+  } finally {
+    ed.close();
+  }
+});
+
+await test('lookup browses nearby from a private CSV pin, shows OSM fallback notice, and keeps recent lookups', async () => {
+  const calls = [];
+  const fetchImpl = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    if (body.mode === 'nearby' && body.lat === 10.5 && body.lon === 20.5) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          source: 'osm',
+          cached: false,
+          notice: 'Google Places is unavailable right now; showing OpenStreetMap results.',
+          results: [
+            {
+              id: 'osm:node/1',
+              source: 'osm',
+              name: 'OSM Diner',
+              address: '1 Test St, Testville',
+              city: 'Testville',
+              area: 'Downtown',
+              cuisine: 'Tamil',
+              type: 'Restaurant',
+              lat: 10.501,
+              lon: 20.501,
+              placeId: null,
+            },
+          ],
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ source: 'google-places', cached: false, results: [] }) };
+  };
+  const ed = await createEditor(null, {
+    lookupEndpoint: 'https://food-api.matheesan.ca/lookup',
+    fetchImpl,
+  });
+  let snapshot;
+  try {
+    const { doc, window } = ed;
+    const csv = [
+      'kind,date,photos,city,lat,lon,reason,timeline_source,place_id,semantic_type',
+      'no-venue,2026-01-03,2,Testville,10.5,20.5,no venue name,,,',
+    ].join('\n');
+    await ed.upload('review-file-input', csv, 'food-review.csv', 'text/csv');
+    ed.click('#tab-unresolved');
+    assert.equal(cards(ed, '#review-list .review-card').length, 1);
+    ed.click(doc.querySelector('#review-list button[data-action="use-review"]'));
+    assert.equal(doc.getElementById('lookup-coords').value, '10.50000, 20.50000');
+    ensure(doc.getElementById('lookup-context').textContent.includes('private card pin'), 'context mentions the private pin');
+
+    ed.click('#lookup-nearby');
+    await tick(20);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0], { query: '', city: 'Testville', mode: 'nearby', lat: 10.5, lon: 20.5 });
+    const results = doc.getElementById('lookup-results');
+    ensure(results.textContent.includes('OSM Diner'), 'OSM result shown');
+    ensure(results.textContent.includes('OpenStreetMap results'), 'OSM result group shown');
+    ensure(results.textContent.includes('showing OpenStreetMap results'), 'fallback notice shown');
+    ensure(results.textContent.includes('10.50100, 20.50100'), 'result coordinates shown');
+
+    ed.click(doc.querySelector('#lookup-results button[data-action="pick-lookup"]'));
+    assert.equal(doc.getElementById('place-name').value, 'OSM Diner');
+    assert.equal(doc.getElementById('place-address').value, '1 Test St, Testville');
+    assert.equal(doc.getElementById('place-city').value, 'Testville');
+    assert.equal(doc.getElementById('place-area').value, 'Downtown');
+    assert.equal(doc.getElementById('place-cuisine').value, 'Tamil');
+    doc.getElementById('place-form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    const saved = ed.getStoredState().places.find((place) => place.name === 'OSM Diner');
+    assert.ok(saved, 'OSM pick saved');
+    assert.equal(saved.lat, 10.501);
+    assert.equal(saved.lon, 20.501);
+    assert.equal(saved.lookupSource, 'osm');
+    snapshot = ed.storageSnapshot();
+    assert.ok(window.localStorage.getItem('matheesan-food-editor-lookups-v1')?.includes('OSM Diner'));
+  } finally {
+    ed.close();
+  }
+
+  // Reopen with the same browser storage: recent lookups show before any search and refill the form.
+  const ed2 = await createEditor(snapshot, {
+    lookupEndpoint: 'https://food-api.matheesan.ca/lookup',
+    fetchImpl,
+  });
+  try {
+    const { doc } = ed2;
+    ed2.click('#add-place');
+    const results = doc.getElementById('lookup-results');
+    ensure(results.textContent.includes('Recent lookups'), 'recent lookups section shown');
+    const recentButton = [...doc.querySelectorAll('#lookup-results button[data-action="pick-lookup"]')].find((button) =>
+      button.textContent.includes('OSM Diner'),
+    );
+    assert.ok(recentButton, 'recent OSM Diner shown');
+    ed2.click(recentButton);
+    assert.equal(doc.getElementById('place-name').value, 'OSM Diner');
+    assert.equal(doc.getElementById('place-city').value, 'Testville');
+    assert.equal(doc.getElementById('place-address').value, '1 Test St, Testville');
+    ed2.click('#lookup-clear-recent');
+    assert.equal(doc.getElementById('lookup-clear-recent').hidden, true);
+    ensure(!doc.getElementById('lookup-results').textContent.includes('Recent lookups'), 'recent lookups cleared');
+  } finally {
+    ed2.close();
+  }
+});
+
+await test('lookup errors are shown without breaking manual editing', async () => {
+  const ed = await createEditor(null, {
+    lookupEndpoint: 'https://food-api.matheesan.ca/lookup',
+    fetchImpl: async () => ({
+      ok: false,
+      status: 503,
+      json: async () => ({ error: 'Lookup failed. Try again or type the details manually.' }),
+    }),
+  });
+  try {
+    const { doc, window } = ed;
+    ed.click('#add-place');
+    const query = doc.getElementById('lookup-query');
+    query.value = 'Sahan';
+    query.dispatchEvent(new window.Event('input', { bubbles: true }));
+    ed.click('#lookup-search');
+    await tick(20);
+    const status = doc.getElementById('lookup-status');
+    ensure(status.classList.contains('is-error'), 'lookup error is styled as an error');
+    ensure(status.textContent.includes('Lookup failed'), 'lookup error message shown');
+
+    // Manual entry still works after a failed lookup.
+    doc.getElementById('place-name').value = 'Manual Place';
+    doc.getElementById('place-city').value = 'Toronto';
+    doc.getElementById('place-form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    const saved = ed.getStoredState().places.find((place) => place.name === 'Manual Place');
+    assert.ok(saved, 'manual place saved after lookup error');
   } finally {
     ed.close();
   }
