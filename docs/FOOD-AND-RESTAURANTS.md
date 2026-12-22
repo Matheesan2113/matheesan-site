@@ -1,6 +1,6 @@
 # Food & restaurants: Immich → list → site → Beli
 
-**Status (2026-12-14):** page, importer, refresh script, exports and the local-only `/food/editor/`
+**Status (2026-12-22):** page, importer, refresh script, exports and the `/food/editor/`
 workbench are in place; `src/data/food.json` is populated from Immich. The editor preloads the
 unresolved review rows from the public `src/data/food-review.json` and the classified places (with
 their own Immich thumbnails) from the public `src/data/food-places.json`, so no file upload is
@@ -10,7 +10,10 @@ importer excludes on the next run. The importer can match photos without GPS aga
 Google Timeline export when one is available (the current Pixel export covers 2025-11-28 →
 2026-12-14). When `GOOGLE_PLACES_API_KEY` is configured, Timeline-matched visits are resolved with
 Google Places Place Details and no-venue GPS clusters try Google Nearby Search before falling back
-to OSM/Nominatim. Anything still unresolved stays in review and can be added through the editor.
+to OSM/Nominatim. Unresolved cards now have a **Find restaurant** lookup (server-side proxy in
+`food-api/`, live at `https://food-api.matheesan.ca/lookup`) that searches Google Places (New) by
+name/city or browses nearby restaurants, with an OSM/Nominatim fallback; picking a result autofills
+the card. Anything still unresolved stays in review and can be added through the editor.
 
 ## What lives where
 
@@ -19,7 +22,10 @@ to OSM/Nominatim. Anything still unresolved stays in review and can be added thr
 | `src/pages/food.astro` | yes | `/food/` page: Been vs Want, grouped by city |
 | `src/pages/food/editor.astro` | yes | unlisted `/food/editor/` local-only metadata editor (noindex, not in nav) |
 | `src/scripts/food-editor.mjs` | yes | editor client logic: preloaded review cards, optional CSV parse, localStorage, merges, exports |
+| `src/scripts/food-lookup.mjs` | yes | browser lookup client: endpoint resolution, request/response normalisation, registered/recent matches |
 | `src/styles/food-editor.css` | yes | editor page styles using the site tokens |
+| `src/data/food-lookup.json` | yes | public build-time lookup endpoint (`https://food-api.matheesan.ca/lookup`); no secrets |
+| `food-api/` | yes | Node lookup proxy (`server.mjs`, `lookup.mjs`, `Dockerfile`, `docker-compose.yml`, tests, `deploy/vm525-apply.sh`); key only in server env |
 | `src/components/Life.astro` | yes | "recently eaten" strip (last 5 `been` places, data-driven) |
 | `src/data/food.json` | yes | the public list. Month precision only: `YYYY-MM` |
 | `src/data/food-review.json` | yes | public unresolved feed for the editor: `id,kind,date,photos,city,thumbs` (no addresses/coords/placeIds/asset IDs) |
@@ -49,6 +55,15 @@ CSVs, caches and `discard.json` stay in gitignored `.food-import/`, `/srv/food-i
 editor's browser-local storage/private downloads. Photos that reverse-geocode to a
 home/residential address with no venue name are never guessed onto the public food list; they land
 in `food-review.csv` and appear as review cards.
+
+The optional editor **Find restaurant** lookup is the only browser-to-backend call: it POSTs the
+typed query/city/area (and a pin the owner enters or loads from a private CSV) to the site's own
+lookup proxy, which holds `GOOGLE_PLACES_API_KEY` server-side (never in the repo, static build or
+browser JS; see [`food-api/README.md`](../food-api/README.md)). The proxy does not log search
+terms/coordinates, restricts CORS to `matheesan.ca` + localhost, caches results and caps billable
+Places calls. Picked addresses, `placeId`s and coordinates stay in the editor's browser
+`localStorage`; `food-review.json` and `food-places.json` are still private-data free and
+`food.json` exports remain unchanged.
 
 ## The flow
 
@@ -277,11 +292,15 @@ bookmarked rather than linked from the public nav and is not in `sitemap.xml`.
 **Privacy and architecture:** it is a static Astro page with client-side JavaScript only. Base
 data is embedded at build time from the public `src/data/food.json`, `src/data/food-review.json`
 and `src/data/food-places.json` — no upload is needed. The private `food-review.csv` is only an
-optional advanced file input; edits and discards persist in `localStorage` for that browser. There
-are no uploads, no analytics, no backend calls and no third-party requests (the page also skips the
-site's Google Fonts link). Export files are generated locally as Blobs. `food.json` exports contain
-no addresses, coordinates, placeIds or raw asset IDs; private addresses stay in browser storage and
-the private CSV/`discard.json` exports.
+optional advanced file input; edits, discards and recent lookups persist in `localStorage` for that
+browser. There are no uploads, no analytics and no third-party browser requests (the page also skips
+the site's Google Fonts link). The only network call is the on-demand **Find restaurant** lookup to
+the site's own proxy `https://food-api.matheesan.ca/lookup`, which sends the typed query/city/area
+and any pin you enter or load from a private CSV; the Google Places key stays server-side and the
+proxy does not log searches. Export files are generated locally as Blobs. `food.json` exports
+contain no addresses, coordinates, placeIds or raw asset IDs; private addresses, picked
+`googlePlaceId`/`lat`/`lon` fields stay in browser storage and only the private CSV/`discard.json`
+exports carry addresses (with the export shapes unchanged).
 
 Workflow:
 
@@ -300,11 +319,17 @@ Workflow:
    or **add note**. Discarded rows/places disappear from their normal tabs and from the exports,
    and can be reviewed or restored in the **discarded** tab. On a classified card, the small `×` on
    a thumbnail marks only that photo as garbage (it stays hidden until restored).
-4. Click **add place** on an unresolved card to prefill the form (city and visit month from the
-   row), then fill in name, area, cuisine, private address, first/last visit month, status and
-   note. Saving the place removes the card from the unresolved list in local state (deleting the
-   place brings the card back). You can also click **reset to new place** to add a place manually,
-   or **edit**/**delete**/**discard** existing places.
+4. Click **add place** or **find restaurant** on an unresolved card to prefill the form (city and
+   visit month from the row). The **Find restaurant** panel in the form searches by restaurant name
+   (optionally narrowed by the prefilled city/area), browses nearby restaurants by city/area or a
+   pin (`lat, lon`, also loaded automatically from a private review CSV's no-venue row), and shows
+   matching places already in your list plus recent lookups. Results include name, address,
+   city/area, cuisine/type and coordinates; choosing one autofills name, private address,
+   city/area and cuisine while keeping the picked `placeId`/lat/lon private in browser storage.
+   Confirm and save the place (name, area, cuisine, private address, first/last visit month, status
+   and note); the card then leaves the unresolved list in local state (deleting the place brings the
+   card back). You can also click **reset to new place** to add a place manually, or
+   **edit**/**delete**/**discard** existing places, or **clear recent** to drop remembered lookups.
 5. **Merge duplicates** dedupes by normalised name + city; saving a new place whose name+city
    matches an existing row merges into that row automatically. **Reset to site data** restores the
    places from `src/data/food.json` (discards and unresolved edits are kept); **restore preloaded**
@@ -327,6 +352,50 @@ Workflow:
    manual rows for both `been` and `want`, deduped by normalised name + city, while imported rows
    continue to update first/last visit; discarded rows/assets stay excluded. The private exports
    (`beli-import.csv`, `google-maps-want.csv`, `discard.json`) stay offline and out of git.
+
+### Restaurant lookup proxy (`food-api/`)
+
+The lookup is a small Node 22 HTTP service in [`food-api/`](../food-api/README.md) (no runtime
+dependencies). It is deployed as the `food-lookup` container on VM525 (`core-docker`) on the
+existing `media-network`, behind Nginx Proxy Manager at
+`https://food-api.matheesan.ca/lookup`, with the public DNS A record in Route53 and a router
+dnsmasq override (`food-api.matheesan.ca -> 10.0.30.10`) so the editor also works on home Wi-Fi.
+The deployed `/food/editor/` embeds the endpoint from `src/data/food-lookup.json` and uses
+`http://localhost:8788/lookup` automatically during local Astro development.
+
+- **Data source:** Google Places API (New) Text Search / Nearby Search using the existing
+  `GOOGLE_PLACES_API_KEY` (VM505 `~/.config/matheesan-food/env`; copied to root-only
+  `/opt/stacks/food-lookup/.env` on VM525, never in git, static output, browser JS, responses or
+  logs). If the key is missing, the API errors, or the daily cap is reached, the proxy falls back to
+  OpenStreetMap Nominatim (1 req/s, cached).
+- **Smart results:** city/area hints are appended to the query and geocoded for a 30 km
+  `locationBias`; a card pin or `lat, lon` uses a 1.5 km distance-ranked Nearby Search; the editor
+  also shows places already in your list and recent lookups (localStorage, up to 15) so common
+  picks are one click.
+- **Cost controls:** lookups are cached on disk in `/opt/stacks/food-lookup/data/cache.json`
+  (30 days Google / 14 days OSM; geocodes 90 days), billable Places calls are capped per UTC day
+  (default 250; `FOOD_LOOKUP_DAILY_CAP`), identical concurrent requests share one call, and fatal
+  Google errors disable Google temporarily. Per-IP requests are rate-limited (default 180 / 10 min)
+  and bodies are limited to 4 KB.
+- **Privacy/CORS:** POST JSON bodies keep search text and any private pin out of access-log URLs;
+  the server does not log queries/bodies. CORS is restricted to `https://matheesan.ca`,
+  `https://www.matheesan.ca` and localhost; responses are `no-store`.
+- **Public feed unchanged:** the browser never receives addresses for the public feeds and never
+  sends them back; `food-review.json` and `food-places.json` still contain only
+  `id/kind/date/photos/city/thumbs` and `id/name/city/status/source/thumbs`, and exports keep the
+  same schemas (`food.json` still has no addresses/coordinates/placeIds).
+
+Local run and tests:
+
+```bash
+# proxy on http://127.0.0.1:8788 (reads ~/.config/matheesan-food/env, or export the key)
+npm run food:lookup
+npm run test:lookup    # offline proxy + client lookup tests
+npm run test:editor    # jsdom editor tests, including lookup autofill/private fields/exports
+```
+
+Full deployment details (VM525 stack, NPM host clone, Route53/dnsmasq/DDNS notes and key rotation)
+are in [`food-api/README.md`](../food-api/README.md).
 
 ## Adding a want-to-go entry
 
@@ -456,6 +525,12 @@ to the importer and never commits.
   `--query "restaurant"` or the explicit `--recent 100` fallback.
 - **Everything landed in review** — Nominatim may be unreachable or rate-limiting. The cache makes
   a retry cheap; check `user-agent` and the 1 req/s limit.
+- **Find restaurant lookup fails or shows no results** — check
+  `curl https://food-api.matheesan.ca/health` (should report `googleConfigured: true`) and the
+  `food-lookup` container health on VM525; a notice in the panel means the proxy fell back to
+  OSM/Nominatim (missing/restricted key, quota or daily cap). For local development, run
+  `npm run food:lookup` on `:8788`; CORS rejects origins other than `matheesan.ca` and localhost.
+  If LAN clients resolve the public WAN IP, check the router dnsmasq `food-api` override.
 - **A real restaurant is missing** — it may have no OSM name or be tagged as a non-food venue
   (and no Google Places match). Add it manually as a `been` row (without a rating), improve the
   OSM data, or check the Places cache/errors.

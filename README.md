@@ -141,6 +141,9 @@ they were cleared for public use. If you add a claim, add the source or don't ad
 - **CSP and Referrer-Policy are delivered via `<meta>`** because GitHub Pages cannot set response
   headers. The base CSP is self plus fonts; the contact and drop routes add only their own exact
   function, identity, Turnstile and S3 origins, so backend URLs are not broadcast on every page.
+  The unlisted `/food/editor/` page embeds only the public lookup endpoint
+  `https://food-api.matheesan.ca/lookup` (no key); its static page has its own `<head>` and makes
+  that one same-site POST only when the owner uses **Find restaurant**.
 - **GitHub Pages cannot send HSTS, `X-Frame-Options`/`frame-ancestors`, Permissions-Policy,
   COOP/CORP or `X-Content-Type-Options`.** Those require an edge proxy. See [`SECURITY.md`](SECURITY.md)
   for the recommended edge header set.
@@ -162,4 +165,7 @@ they were cleared for public use. If you add a claim, add the source or don't ad
 
 Pushing to `main` triggers the GitHub Pages workflow. The `drop-api/` and `contact-api/` directories
 are separate Lambda backends; see their READMEs and the private homelab repo for deployment keys and
-allowed-user configuration.
+allowed-user configuration. `food-api/` is the server-side restaurant lookup proxy for
+`/food/editor/`, deployed as a private-key container behind Nginx Proxy Manager on VM525
+(`https://food-api.matheesan.ca`); see [`food-api/README.md`](food-api/README.md) for local run,
+tests, caching/cost caps and deployment.

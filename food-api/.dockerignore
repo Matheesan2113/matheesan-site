@@ -1,0 +1,7 @@
+.env
+.env.*
+data
+test
+node_modules
+*.tar.gz
+*.log

@@ -12,9 +12,11 @@
     "indexnow": "node scripts/indexnow.mjs",
     "food:import": "node scripts/food-import.mjs",
     "food:refresh": "bash scripts/food-refresh.sh",
+    "food:lookup": "node food-api/server.mjs",
     "deploy": "astro build && gh-pages -d dist -b gh-pages",
     "food:preload": "node scripts/food-review-preload.mjs",
     "test:editor": "node scripts/test-food-editor.mjs",
+    "test:lookup": "node --test food-api/test/lookup.test.mjs scripts/test-food-lookup.mjs",
     "test:pipeline": "node scripts/test-food-pipeline.mjs"
   },
   "dependencies": {

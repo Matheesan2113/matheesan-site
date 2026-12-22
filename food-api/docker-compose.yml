@@ -1,0 +1,33 @@
+# Production stack on VM525 (core-docker): tiny lookup proxy behind Nginx Proxy Manager.
+# Secrets live only in /opt/stacks/food-lookup/.env (root:root 0600), never in git.
+services:
+  food-lookup:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: matheesan-food-lookup:local
+    container_name: food-lookup
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      FOOD_LOOKUP_HOST: 0.0.0.0
+      FOOD_LOOKUP_PORT: "8788"
+      FOOD_LOOKUP_CACHE_FILE: /data/cache.json
+    volumes:
+      - ./data:/data
+    networks:
+      - media-network
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 256m
+
+networks:
+  media-network:
+    external: true
