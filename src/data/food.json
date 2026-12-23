@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-22",
+  "updated": "2026-12-23",
   "generatedFrom": "immich",
   "places": [
     {
@@ -14,7 +14,8 @@
       "lastVisit": "2026-12",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "jin-ok-hwa-original-chicken-restaurant",
@@ -27,7 +28,8 @@
       "lastVisit": "2026-08",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "place-4a2y5s",
@@ -40,7 +42,8 @@
       "lastVisit": "2026-08",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "pizza-hut",
@@ -53,7 +56,8 @@
       "lastVisit": "2026-08",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "marathi-mississauga",
@@ -66,7 +70,8 @@
       "lastVisit": "2026-05",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "matsuda-japanese-cuisine-steeles-location-toronto",
@@ -79,7 +84,8 @@
       "lastVisit": "2026-04",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "meataa-7-authentic-charcoal-bbq-toronto",
@@ -92,7 +98,64 @@
       "lastVisit": "2025-07",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
+    },
+    {
+      "id": "newton-food-centre-singapore",
+      "name": "Newton Food Centre",
+      "city": "Singapore",
+      "area": "Newton",
+      "cuisine": "Food court",
+      "status": "been",
+      "firstVisit": "2025-05",
+      "lastVisit": "2025-05",
+      "note": null,
+      "link": null,
+      "source": "manual",
+      "sample": false
+    },
+    {
+      "id": "soi-55-thai-kitchen-yap-kwan-seng-kuala-lumpur",
+      "name": "Soi 55 Thai Kitchen - Yap Kwan Seng",
+      "city": "Kuala Lumpur",
+      "area": null,
+      "cuisine": "Thai",
+      "status": "been",
+      "firstVisit": "2025-02",
+      "lastVisit": "2025-02",
+      "note": null,
+      "link": null,
+      "source": "manual",
+      "sample": false
+    },
+    {
+      "id": "tsurutontan-udon-noodle-brasserie-shibuya-shibuya",
+      "name": "TsuruTonTan UDON NOODLE Brasserie SHIBUYA",
+      "city": "Shibuya",
+      "area": "24",
+      "cuisine": "Japanese",
+      "status": "been",
+      "firstVisit": "2025-02",
+      "lastVisit": "2025-02",
+      "note": null,
+      "link": null,
+      "source": "manual",
+      "sample": false
+    },
+    {
+      "id": "minora-cuisine-singapore",
+      "name": "Minora Cuisine",
+      "city": "Singapore",
+      "area": "Rochor",
+      "cuisine": "Indian",
+      "status": "been",
+      "firstVisit": "2025-02",
+      "lastVisit": "2025-02",
+      "note": null,
+      "link": null,
+      "source": "manual",
+      "sample": false
     },
     {
       "id": "hainan-jeefan-restaurant-2-ebisu-shop",
@@ -105,7 +168,8 @@
       "lastVisit": "2025-02",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "restaurant-20-victoria-toronto",
@@ -118,7 +182,22 @@
       "lastVisit": "2024-12",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
+    },
+    {
+      "id": "ana-s-hotspot-burgers-wings-pasta-and-more-toronto",
+      "name": "Ana’s Hotspot | Burgers, Wings, Pasta and More",
+      "city": "Toronto",
+      "area": "Scarborough",
+      "cuisine": "Fast Food",
+      "status": "been",
+      "firstVisit": "2024-11",
+      "lastVisit": "2024-11",
+      "note": null,
+      "link": null,
+      "source": "manual",
+      "sample": false
     },
     {
       "id": "ginza-iwa",
@@ -131,7 +210,8 @@
       "lastVisit": "2023-09",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "place-c8o3cz",
@@ -144,7 +224,8 @@
       "lastVisit": "2023-09",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "osshimachi",
@@ -157,7 +238,8 @@
       "lastVisit": "2023-09",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "place-nbks1a",
@@ -170,7 +252,8 @@
       "lastVisit": "2023-09",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "place-njy8p7",
@@ -183,7 +266,8 @@
       "lastVisit": "2023-09",
       "note": null,
       "link": "https://www.ohyama.com/ueno",
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "551-horai",
@@ -196,7 +280,8 @@
       "lastVisit": "2023-09",
       "note": null,
       "link": "https://www.551horai.co.jp/",
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "place-1ujoj16",
@@ -209,7 +294,8 @@
       "lastVisit": "2023-09",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "place-19i1dr0",
@@ -222,7 +308,8 @@
       "lastVisit": "2023-09",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "bar-one",
@@ -235,7 +322,8 @@
       "lastVisit": "2023-09",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "heavenly-news",
@@ -248,7 +336,8 @@
       "lastVisit": "2023-09",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "place-qlhxk6",
@@ -261,7 +350,8 @@
       "lastVisit": "2023-09",
       "note": null,
       "link": "https://www.pomunoki.com/shop/kanto/tokyo/shop-0424.html",
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "jinsee-bakery-new-york",
@@ -274,7 +364,8 @@
       "lastVisit": "2023-07",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "smash-kitchen-and-bar-markham",
@@ -287,7 +378,50 @@
       "lastVisit": "2023-02",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
+    },
+    {
+      "id": "mr-chimaek-markham",
+      "name": "Mr.Chimaek",
+      "city": "Markham",
+      "area": null,
+      "cuisine": "Korean",
+      "status": "been",
+      "firstVisit": "2022-12",
+      "lastVisit": "2022-12",
+      "note": "Was the best Korean Fried Chicken I've ever had. The skin was just thin enough, crispy enough, saucy enough, and the meat was moist, tender and juicy. Flavours were spot on.",
+      "link": null,
+      "source": "manual",
+      "sample": false
+    },
+    {
+      "id": "padrino-s-cuban-restaurant-fort-lauderdale",
+      "name": "Padrino’s Cuban Restaurant",
+      "city": "Fort Lauderdale",
+      "area": "Lake Ridge",
+      "cuisine": "Cuban",
+      "status": "been",
+      "firstVisit": "2022-05",
+      "lastVisit": "2022-05",
+      "note": null,
+      "link": null,
+      "source": "manual",
+      "sample": false
+    },
+    {
+      "id": "tropical-acres-steakhouse-fort-lauderdale",
+      "name": "Tropical Acres Steakhouse",
+      "city": "Fort Lauderdale",
+      "area": null,
+      "cuisine": "Steak House",
+      "status": "been",
+      "firstVisit": "2022-05",
+      "lastVisit": "2022-05",
+      "note": null,
+      "link": null,
+      "source": "manual",
+      "sample": false
     },
     {
       "id": "kamakura-japanese-cuisine-and-sushi-fremont-seattle-seattle",
@@ -300,7 +434,36 @@
       "lastVisit": "2022-04",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
+    },
+    {
+      "id": "pakka-local-indian-cuisine-surrey-surrey",
+      "name": "Pakka Local Indian Cuisine | Surrey",
+      "city": "Surrey",
+      "area": null,
+      "cuisine": "Indian",
+      "status": "been",
+      "firstVisit": "2022-04",
+      "lastVisit": "2022-04",
+      "note": null,
+      "link": null,
+      "source": "manual",
+      "sample": false
+    },
+    {
+      "id": "osaka-sushi-markham",
+      "name": "Osaka Sushi",
+      "city": "Markham",
+      "area": "Markham",
+      "cuisine": "Japanese",
+      "status": "been",
+      "firstVisit": "2020-08",
+      "lastVisit": "2020-08",
+      "note": null,
+      "link": null,
+      "source": "manual",
+      "sample": false
     },
     {
       "id": "sahan-restaurant-toronto",
@@ -313,7 +476,8 @@
       "lastVisit": "2018-08",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "reuben-s-deli-and-steaks-montreal",
@@ -326,7 +490,8 @@
       "lastVisit": "2018-07",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     },
     {
       "id": "mcdonald-s-toronto",
@@ -339,7 +504,22 @@
       "lastVisit": "2016-12",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
+    },
+    {
+      "id": "jack-s-sankofa-square-toronto",
+      "name": "Jack's Sankofa Square",
+      "city": "Toronto",
+      "area": "Old Toronto",
+      "cuisine": "Hamburger",
+      "status": "been",
+      "firstVisit": "2013-12",
+      "lastVisit": "2013-12",
+      "note": null,
+      "link": null,
+      "source": "manual",
+      "sample": false
     },
     {
       "id": "mandarin-restaurant-markham",
@@ -352,11 +532,8 @@
       "lastVisit": "2013-05",
       "note": null,
       "link": null,
-      "source": "immich"
+      "source": "immich",
+      "sample": false
     }
-  ],
-  "review": {
-    "photosWithoutGps": 939,
-    "photosWithoutVenue": 22
-  }
+  ]
 }
