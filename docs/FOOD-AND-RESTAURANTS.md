@@ -1,6 +1,6 @@
 # Food & restaurants: Immich → list → site → Beli
 
-**Status (2026-12-22):** page, importer, refresh script, exports and the `/food/editor/`
+**Status (2026-12-23):** page, importer, refresh script, exports and the `/food/editor/`
 workbench are in place; `src/data/food.json` is populated from Immich. The editor preloads the
 unresolved review rows from the public `src/data/food-review.json` and the classified places (with
 their own Immich thumbnails) from the public `src/data/food-places.json`, so no file upload is
@@ -14,6 +14,11 @@ to OSM/Nominatim. Unresolved cards now have a **Find restaurant** lookup (server
 `food-api/`, live at `https://food-api.matheesan.ca/lookup`) that searches Google Places (New) by
 name/city or browses nearby restaurants, with an OSM/Nominatim fallback; picking a result autofills
 the card. Anything still unresolved stays in review and can be added through the editor.
+The importer now runs a **broad, deduped multi-query scan** (36 food/cuisine smart-search queries,
+2,000 items per query, page size 1,000, cached across re-runs) by default. It seeds the existing
+kept places/review assets first, derives discarded asset IDs from old discarded row/place IDs,
+keeps existing `food.json` rows untouched by default, and caps the editor review feed
+(`--review-cap`, default 400 rows) so `/food/editor/` stays mobile-friendly.
 
 ## What lives where
 
@@ -40,7 +45,7 @@ the card. Anything still unresolved stays in review and can be added through the
 | `.food-import/food-review.csv` | **no** (gitignored) | photos with no GPS / no confirmable venue, plus Timeline columns where matched |
 | `.food-import/food-review-rows.json` | **no** (gitignored) | same review rows with private Immich asset IDs, used by the preload script |
 | `.food-import/places-assets.json` | **no** (gitignored) | private map of place id → Immich asset IDs (from clustering), used by the preload script |
-| `.food-import/{asset,nominatim,venue-fallback,places}-cache.json` | **no** (gitignored) | importer caches: assets (full timestamps), OSM geocodes, OSM nearby fallback, and every Google Places response (details + nearby) |
+| `.food-import/{asset,nominatim,venue-fallback,places,search}-cache.json` | **no** (gitignored) | importer caches: assets (full timestamps), OSM geocodes, OSM nearby fallback, every Google Places response (details + nearby), and smart-search query results |
 | `/srv/food-import/discard.json` (or `--discard <path>`) | **no** (never committed; `discard.json` is gitignored) | private owner discard list `{ assetIds: [...], rows: [...] }` |
 
 Privacy rule: the repo is public, so `food.json` contains **no coordinates, no addresses and no
@@ -67,10 +72,20 @@ Places calls. Picked addresses, `placeId`s and coordinates stay in the editor's 
 
 ## The flow
 
-1. `POST /api/search/smart` on Immich with the query `food` (env `--query`). Up to `--limit` assets
-   (default 1500; smart search mixes images and videos, so this covers the ~1,053 images in the
-   current library). If the ML service is down the script stops instead of writing a partial list;
-   `--recent N` is an explicit fallback that scans recent assets (and can include non-food photos).
+1. `POST /api/search/smart` on Immich with the default broad query list (`food`, `restaurant`,
+   `meal`, `dinner`, `lunch`, `breakfast`, `brunch`, `coffee`, `cafe`, `bakery`, `dessert`, `drink`,
+   `cocktail`, `menu`, `pizza`, `sushi`, `burger`, `noodles`, `ramen`, `barbecue`, `steak`, `salad`,
+   `sandwich`, `pasta`, `curry`, `dim sum`, `dumpling`, `pho`, `taco`, `ice cream`, `bubble tea`,
+   `beer`, `wine`, `street food`, `seafood`, `hot pot`), or `--queries <csv>` / `--query <text>`.
+   Each query is paginated up to `--limit` raw items (default 2000) with `--page-size` (default
+   1000), and results are deduped by Immich asset id across queries before EXIF fetches (videos are
+   skipped). Query results are cached in `.food-import/search-cache.json` for 24 h by default
+   (`--search-cache-ttl`, `--no-search-cache`); asset details are cached for 7 days, so re-runs are
+   cheap. `--since` / `--until` (YYYY-MM-DD) and `--months` narrow scans by date/year. Existing
+   kept place/review assets are always seeded into the candidate list even if a search misses them.
+   `--max-assets` can cap the unique candidates processed per run (0 = unlimited). If the ML
+   service is down, stale cached query results are used when available; otherwise `--recent N` is
+   an explicit fallback that scans recent assets (and can include non-food photos).
 2. `GET /api/assets/:id` for each asset, reading `exifInfo.dateTimeOriginal`, `latitude`,
    `longitude`, plus `localDateTime`, `fileCreatedAt` and `exifInfo.timeZone`. Results are cached in
    `.food-import/asset-cache.json` for 7 days with the full UTC timestamp and local wall-clock
@@ -98,22 +113,32 @@ Places calls. Picked addresses, `placeId`s and coordinates stay in the editor's 
    meal_delivery`; `food` is a returned type but is rejected by the API as an included type.
    **Cost controls:** every successful response is cached in `.food-import/places-cache.json`
    (details keyed by `placeId`, nearby keyed by rounded coordinates + radius), cache hits are free,
-   and network calls are capped at `--places-cap` (default 150) per run. On an API error (restricted
-   key, API not enabled, quota) the importer logs the exact error, stops further Places calls and
-   continues with OSM only; `--no-google-places` forces OSM-only.
+   and network calls are capped at `--places-cap` (default 150) per run. The run summary reports
+   call counts split by detail/nearby and a cost proxy (about US$0.017/detail and US$0.032/nearby
+   at 2026 list-price order of magnitude; failed calls and cache hits cost nothing). On an API
+   error (restricted key, API not enabled, quota) the importer logs the exact error, stops further
+   Places calls and continues with OSM only; `--no-google-places` forces OSM-only.
 7. If Google Places was unavailable or found nothing, a GPS cluster with no confirmable OSM venue
    uses the Nominatim nearby fallback (bounded to the cluster radius, 1 req/s, closest named food
    venue among restaurant, cafe, fast_food, bar, pub, bakery, ice_cream and food_court;
-   `--nearest-radius <m>`, `--no-nearest-venue` to disable). The public Overpass instances are
-   rate-limited/banned from VM505, so that fallback uses Nominatim `/search` instead. Clusters
-   that are still unresolved go to review with their coordinates, `placeId` and `semanticType`
-   where matched from Timeline.
-8. Places are deduped by normalised name + city. One row per place, with the earliest and latest
-   photo month. Hand-added/editor rows (`source` not `immich`) are preserved across imports for
-   both `want` and `been`, deduped by normalised name + city; imported rows keep updating their
-   first/last visit months and fill any missing public metadata from a matching manual row. Sample
-   rows are dropped once a real import finds at least one place.
-9. Outputs are written atomically.
+   `--nearest-radius <m>`, `--no-nearest-venue` to disable; `--nearest-cap` defaults to 40 cluster
+   lookups per run, 0 = unlimited, and capped skips are cached so re-runs stay cheap). The public
+   Overpass instances are rate-limited/banned from
+   VM505, so that fallback uses Nominatim `/search` instead. Clusters that are still unresolved
+   (including when the Places or nearest-venue cap is reached) go to review with their
+   coordinates, `placeId` and `semanticType` where matched from Timeline.
+8. Places are deduped by normalised name + city (and by existing place asset mapping). One row per
+   place, with the earliest and latest photo month. **Existing rows in `--out` are kept untouched
+   by default** and newly resolved clusters are appended; matching existing places get their new
+   private asset IDs appended after their existing ones so current thumbnails stay first.
+   Hand-added/editor rows (`source` not `immich`) are preserved across imports for both `want` and
+   `been`, deduped by normalised name + city. `--recompute-imported` restores the previous behaviour
+   where imported rows refresh their first/last visit months from the scan; sample placeholder rows
+   are still dropped once a real import finds at least one place.
+9. Review rows are grouped by date/reason (no-GPS) or cluster (no-venue). Previously kept review
+   rows are preserved first; then no-venue rows; then newer no-GPS rows up to `--review-cap`
+   (default 400 rows, 0 = unlimited). Capped counts are logged and included in the summary. Outputs
+   are written atomically.
 
 Run it:
 
@@ -124,10 +149,11 @@ node scripts/food-import.mjs --dry-run
 node scripts/food-import.mjs
 ```
 
-Options: `--query`, `--limit`, `--months`, `--radius`, `--nearest-radius`, `--no-nearest-venue`,
-`--places-cap`, `--no-google-places`, `--recent`, `--timeline`, `--no-timeline`,
-`--timeline-window`, `--discard`, `--no-discard`, `--out`, `--out-dir`, `--dry-run`,
-`--allow-shrink`, `--verbose`, `--help`.
+Options: `--queries`, `--query`, `--limit`, `--page-size`, `--search-cache-ttl`, `--no-search-cache`,
+`--max-assets`, `--months`, `--since`, `--until`, `--radius`, `--nearest-radius`,
+`--no-nearest-venue`, `--nearest-cap`, `--places-cap`, `--no-google-places`, `--review-cap`,
+`--recompute-imported`, `--recent`, `--timeline`, `--no-timeline`, `--timeline-window`, `--discard`,
+`--no-discard`, `--out`, `--out-dir`, `--dry-run`, `--allow-shrink`, `--verbose`, `--help`.
 
 ### Discard list (`discard.json`)
 
@@ -147,7 +173,12 @@ entries are persisted in the editor's `localStorage` too.
 - **`rows`** matches private review row IDs (`review-…`) and place IDs (the slug used in
   `food.json`, for example `pizza-hut`). Discarded review rows are left out of
   `food-review.csv`/`food-review-rows.json`; discarded places are left out of `food.json` and
-  `places-assets.json`. The shrink guard ignores places the owner deliberately discarded.
+  `places-assets.json`. The shrink guard ignores places the owner deliberately discarded. For
+  older discard files that only list row/place IDs, the importer also derives the private asset IDs
+  from the previous `food-review-rows.json` and `places-assets.json` before EXIF/clustering, so
+  discarded photos cannot resurface through a broader scan, a new cluster or a changed row id.
+  Backfill `assetIds` into `/srv/food-import/discard.json` (with a private backup) when the owner
+  discards rows so the protection survives later review-row rewrites.
 - The importer writes `.food-import/places-assets.json` (place id → private Immich asset IDs) for
   every kept place; the preload script uses it for the classified thumbnails.
 
@@ -185,7 +216,8 @@ must be enabled. Never commit the key or put it in the repo. The importer never 
 **Cost note:** Place Details calls are made once per unique Timeline `placeId` (cached forever in
 `.food-import/places-cache.json`) and Nearby Search calls once per unique coordinate cluster that
 would otherwise go to review. `--places-cap` defaults to 150 billed calls per run; cache hits do
-not count and cost nothing. Use `--no-google-places` for an OSM-only dry run, or delete/inspect
+not count and cost nothing. The importer logs `placesCalls`, details/nearby split and a USD cost
+proxy at the end of each run (and in `--dry-run`). Use `--no-google-places` for an OSM-only dry run, or delete/inspect
 the private cache file. If the key is missing, restricted, or the API is not enabled, the importer
 logs the exact API error once, stops further Google calls, and continues with OSM only.
 
@@ -264,7 +296,9 @@ node scripts/food-review-preload.mjs --places-only  # only rebuild food-places.j
 - It fetches up to 2 small thumbnails per review row from Immich
   (`GET /api/assets/<id>/thumbnail?size=thumbnail`; Immich 3.4 no longer accepts `size=small`),
   resizes them to ≤256px JPEG with sharp, and keeps the total under ~9.5 MB. No-venue rows and
-  newer dates are prioritised; stale thumbnails for resolved rows are removed.
+  newer dates are prioritised; stale thumbnails for resolved rows are removed. `--max-rows`
+  (default 500; 0 = unlimited) is a final safety cap on public review cards so the editor stays
+  mobile-friendly even if the importer is run with `--review-cap 0`.
 - Public review output: `src/data/food-review.json` (array of
   `{ id, kind: "no-gps"|"no-venue", date, photos, city, thumbs }`) and
   `public/food-review/<rowid>-1.jpg`. Rows with no available asset IDs still appear with
@@ -349,8 +383,10 @@ Workflow:
 7. Send the exported `food.json` back (attach it to the Orca item) or commit it to replace
    `src/data/food.json`, and attach `discard.json` to the Orca item so HomelabOps places it at
    `/srv/food-import/discard.json` (mode 600) for the next import. The next daily refresh preserves
-   manual rows for both `been` and `want`, deduped by normalised name + city, while imported rows
-   continue to update first/last visit; discarded rows/assets stay excluded. The private exports
+   manual rows for both `been` and `want`, deduped by normalised name + city, and by default keeps
+   existing imported rows untouched while appending newly resolved places; pass
+   `--recompute-imported` to refresh imported rows' first/last visit months. Discarded rows/assets
+   stay excluded. The private exports
    (`beli-import.csv`, `google-maps-want.csv`, `discard.json`) stay offline and out of git.
 
 ### Restaurant lookup proxy (`food-api/`)
@@ -443,7 +479,8 @@ The refresh must run on a homelab host that can reach Immich. **Do not add a Git
 4. runs the importer, passing the default Timeline path (`${FOOD_TIMELINE_FILE:-/srv/food-import/Timeline_pixel.json}`)
    and the default discard list (`${FOOD_DISCARD_FILE:-/srv/food-import/discard.json}`) when those
    files exist (unless the matching `--timeline`/`--no-timeline` or `--discard`/`--no-discard`
-   flag was supplied),
+   flag was supplied). By default this is the cached broad scan and existing `food.json` rows are
+   kept untouched while new places are appended; add `--recompute-imported` for a full refresh,
 5. commits `src/data/food.json` and pushes to `main` (the site deploys from that push).
 
 Use a dedicated checkout, for example `/srv/matheesan-site` on VM505, owned by the service user,

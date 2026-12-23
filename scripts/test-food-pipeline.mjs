@@ -11,7 +11,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -64,12 +64,26 @@ const tinyJpeg = await sharp({
   .toBuffer();
 
 let thumbnailRequests = 0;
+const smartSearchRequests = [];
+const assetDetailRequests = [];
 const server = createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
   if (req.method === 'POST' && url.pathname === '/api/search/smart') {
-    req.resume();
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ assets: { items: assets.map((asset) => ({ id: asset.id, type: 'IMAGE' })), nextPage: null } }));
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      let parsed = {};
+      try {
+        parsed = JSON.parse(body || '{}');
+      } catch {
+        parsed = {};
+      }
+      smartSearchRequests.push({ query: parsed.query, size: parsed.size, page: parsed.page });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ assets: { items: assets.map((asset) => ({ id: asset.id, type: 'IMAGE' })), nextPage: null } }));
+    });
     return;
   }
   if (req.method === 'GET' && /^\/api\/assets\/[^/]+\/thumbnail$/.test(url.pathname)) {
@@ -80,6 +94,7 @@ const server = createServer((req, res) => {
   }
   if (req.method === 'GET' && /^\/api\/assets\/[^/]+$/.test(url.pathname)) {
     const id = decodeURIComponent(url.pathname.split('/').pop());
+    assetDetailRequests.push(id);
     const asset = assets.find((entry) => entry.id === id);
     if (!asset) {
       res.writeHead(404, { 'content-type': 'application/json' });
@@ -171,6 +186,8 @@ const test = async (name, fn) => {
 try {
   let baselinePrivate;
   let baselineOut;
+  let baselineSearchRequests = 0;
+  let baselineDetailRequests = 0;
 
   await test('importer baseline clusters places and writes places-assets.json', async () => {
     baselineOut = path.join(tmp, 'baseline-food.json');
@@ -185,6 +202,18 @@ try {
       '--no-discard',
     ]);
     assert.equal(result.status, 0, result.stderr || result.stdout);
+    const queries = smartSearchRequests.map((entry) => entry.query);
+    assert.ok(smartSearchRequests.length >= 10, 'default broad scan runs multiple queries');
+    assert.equal(new Set(queries).size, queries.length, 'each default query searched once');
+    assert.equal(queries[0], 'food', 'original food query stays first');
+    assert.ok(smartSearchRequests.every((entry) => entry.size === 1000), 'uses the larger page size');
+    assert.equal(
+      Math.max(...assets.map((asset) => assetDetailRequests.filter((id) => id === asset.id).length)),
+      1,
+      'assets matched by multiple queries are deduped before EXIF fetch',
+    );
+    baselineSearchRequests = smartSearchRequests.length;
+    baselineDetailRequests = assetDetailRequests.length;
     const food = JSON.parse(readFileSync(baselineOut, 'utf8'));
     assert.deepEqual(food.places.map((place) => place.name).sort(), ['Garbage Grill', 'Test Diner', 'Token Cafe']);
     const placeAssets = JSON.parse(readFileSync(path.join(baselinePrivate, 'places-assets.json'), 'utf8'));
@@ -194,6 +223,77 @@ try {
     const reviewRows = JSON.parse(readFileSync(path.join(baselinePrivate, 'food-review-rows.json'), 'utf8')).rows;
     assert.equal(reviewRows.length, 2);
     assert.deepEqual(reviewRows.map((row) => row.assetIds[0]).sort(), ['asset-d', 'asset-g']);
+  });
+
+  await test('importer reuses cached smart-search results and asset details on a re-run', async () => {
+    const cachedOut = path.join(tmp, 'cached-food.json');
+    const result = await run(IMPORT_SCRIPT, [
+      '--out',
+      cachedOut,
+      '--out-dir',
+      baselinePrivate,
+      '--no-google-places',
+      '--no-timeline',
+      '--no-discard',
+    ]);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.equal(smartSearchRequests.length, baselineSearchRequests, 'search-cache hit avoids Immich smart search');
+    assert.equal(assetDetailRequests.length, baselineDetailRequests, 'asset-cache hit avoids EXIF refetch');
+    assert.match(result.stderr, /cached quer/);
+    const food = JSON.parse(readFileSync(cachedOut, 'utf8'));
+    assert.deepEqual(food.places.map((place) => place.name).sort(), ['Garbage Grill', 'Test Diner', 'Token Cafe']);
+  });
+
+  await test('importer keeps existing rows untouched by default and recomputes with --recompute-imported', async () => {
+    const existingPath = path.join(tmp, 'existing-food.json');
+    const existingFood = JSON.parse(readFileSync(baselineOut, 'utf8'));
+    const diner = existingFood.places.find((place) => place.name === 'Test Diner');
+    diner.firstVisit = '1999-01';
+    diner.lastVisit = '1999-01';
+    diner.note = 'Owner note';
+    diner.sample = false;
+    writeFileSync(existingPath, `${JSON.stringify(existingFood, null, 2)}\n`);
+
+    const preserved = await run(IMPORT_SCRIPT, [
+      '--out',
+      existingPath,
+      '--out-dir',
+      baselinePrivate,
+      '--query',
+      'food',
+      '--no-google-places',
+      '--no-timeline',
+      '--no-discard',
+    ]);
+    assert.equal(preserved.status, 0, preserved.stderr || preserved.stdout);
+    assert.match(preserved.stderr, /3 existing row\(s\) preserved/);
+    const keptFood = JSON.parse(readFileSync(existingPath, 'utf8'));
+    const keptDiner = keptFood.places.find((place) => place.name === 'Test Diner');
+    assert.equal(keptDiner.firstVisit, '1999-01', 'existing visit month untouched');
+    assert.equal(keptDiner.note, 'Owner note');
+    assert.equal(keptDiner.sample, false);
+    const keptAssets = JSON.parse(readFileSync(path.join(baselinePrivate, 'places-assets.json'), 'utf8'));
+    assert.deepEqual(keptAssets[slugify('Test Diner Testville')], ['asset-a', 'asset-b'], 'existing asset order kept');
+
+    const recomputedPath = path.join(tmp, 'recomputed-food.json');
+    const recomputed = await run(IMPORT_SCRIPT, [
+      '--out',
+      recomputedPath,
+      '--out-dir',
+      baselinePrivate,
+      '--query',
+      'food',
+      '--no-google-places',
+      '--no-timeline',
+      '--no-discard',
+      '--recompute-imported',
+    ]);
+    assert.equal(recomputed.status, 0, recomputed.stderr || recomputed.stdout);
+    const refreshed = JSON.parse(readFileSync(recomputedPath, 'utf8'));
+    const refreshedDiner = refreshed.places.find((place) => place.name === 'Test Diner');
+    assert.equal(refreshedDiner.firstVisit, '2026-05', '--recompute-imported refreshes visit months');
+    assert.equal(refreshedDiner.note, null);
+    assert.ok(!Object.prototype.hasOwnProperty.call(refreshedDiner, 'sample'));
   });
 
   let discardedOut;
@@ -258,6 +358,85 @@ try {
     ]);
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /Discard file not found/);
+  });
+
+  await test('importer caps review rows while keeping the newest no-GPS dates', async () => {
+    const capOut = path.join(tmp, 'capped-food.json');
+    const capPrivate = path.join(tmp, 'capped-private');
+    const result = await run(IMPORT_SCRIPT, [
+      '--out',
+      capOut,
+      '--out-dir',
+      capPrivate,
+      '--query',
+      'food',
+      '--review-cap',
+      '1',
+      '--no-google-places',
+      '--no-timeline',
+      '--no-discard',
+    ]);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.match(result.stderr, /Review cap: kept 1 of 2 row\(s\)/);
+    const reviewRows = JSON.parse(readFileSync(path.join(capPrivate, 'food-review-rows.json'), 'utf8')).rows;
+    assert.equal(reviewRows.length, 1);
+    assert.equal(reviewRows[0].date, '2026-08-03');
+    const food = JSON.parse(readFileSync(capOut, 'utf8'));
+    assert.equal(food.review.photosWithoutGps, 1);
+    assert.equal(food.places.find((place) => place.name === 'Test Diner').firstVisit, '2026-05');
+  });
+
+  await test('importer derives discarded asset ids from old review-row ids', async () => {
+    const derivedOut = path.join(tmp, 'derived-food.json');
+    const derivedPrivate = path.join(tmp, 'derived-private');
+    const discardedReviewId = reviewIdFor('no-gps', '2026-08-02', '', '', '', 'no GPS in EXIF');
+    const discardFile = path.join(tmp, 'rows-only-discard.json');
+    writeFileSync(discardFile, JSON.stringify({ assetIds: [], rows: [discardedReviewId] }));
+    mkdirSync(derivedPrivate, { recursive: true });
+    writeFileSync(
+      path.join(derivedPrivate, 'food-review-rows.json'),
+      JSON.stringify({
+        schema: 1,
+        updated: '2026-08-05',
+        rows: [
+          {
+            id: discardedReviewId,
+            kind: 'no-gps',
+            date: '2026-08-02',
+            photos: 1,
+            city: null,
+            lat: null,
+            lon: null,
+            reason: 'no GPS in EXIF',
+            timeline_source: '',
+            place_id: '',
+            semantic_type: '',
+            assetIds: ['asset-d'],
+          },
+        ],
+      }),
+    );
+    const result = await run(IMPORT_SCRIPT, [
+      '--out',
+      derivedOut,
+      '--out-dir',
+      derivedPrivate,
+      '--query',
+      'food',
+      '--discard',
+      discardFile,
+      '--no-google-places',
+      '--no-timeline',
+    ]);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.match(result.stderr, /derived 1 hidden asset id/);
+    assert.match(result.stderr, /skipped 1 asset before clustering\/review/);
+    const reviewRows = JSON.parse(readFileSync(path.join(derivedPrivate, 'food-review-rows.json'), 'utf8')).rows;
+    assert.deepEqual(reviewRows.map((row) => row.date), ['2026-08-03']);
+    const cache = JSON.parse(readFileSync(path.join(derivedPrivate, 'asset-cache.json'), 'utf8'));
+    assert.ok(!cache['asset-d'], 'derived discarded asset never fetched or cached');
+    const placeAssets = JSON.parse(readFileSync(path.join(derivedPrivate, 'places-assets.json'), 'utf8'));
+    assert.ok(!JSON.stringify(placeAssets).includes('asset-d'));
   });
 
   await test('preload writes public place thumbs and reuses existing files on the next run', async () => {
@@ -343,6 +522,33 @@ try {
     for (const row of rows) {
       assert.deepEqual(Object.keys(row).sort(), ['city', 'date', 'id', 'kind', 'photos', 'thumbs']);
     }
+  });
+
+  await test('preload caps public review cards with --max-rows', async () => {
+    const cappedOut = path.join(tmp, 'food-review-capped.json');
+    const cappedImages = path.join(tmp, 'food-review-capped-images');
+    const result = await run(PRELOAD_SCRIPT, [
+      '--no-places',
+      '--out-dir',
+      baselinePrivate,
+      '--review-csv',
+      path.join(baselinePrivate, 'food-review.csv'),
+      '--rows-json',
+      path.join(baselinePrivate, 'food-review-rows.json'),
+      '--asset-cache',
+      path.join(baselinePrivate, 'asset-cache.json'),
+      '--out',
+      cappedOut,
+      '--images-dir',
+      cappedImages,
+      '--max-rows',
+      '1',
+    ]);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.match(result.stderr, /Review card cap: kept 1 of 2 row\(s\)/);
+    const rows = JSON.parse(readFileSync(cappedOut, 'utf8'));
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].date, '2026-08-03');
   });
 
   console.log(`\n${results.length} food pipeline test(s) passed.`);

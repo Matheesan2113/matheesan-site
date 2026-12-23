@@ -62,6 +62,8 @@ Options:
   --thumbs <n>              max thumbnails per review row (default 2)
   --size <px>               max review thumbnail edge in pixels (default 256)
   --max-mb <n>              total review thumbnail budget in MB (default 9.5)
+  --max-rows <n>            max review cards in the public feed (default 500; 0 =
+                            unlimited). No-venue and newer rows are kept first.
   --food <path>             public place list (default src/data/food.json)
   --places-assets <path>    importer place -> asset map (default <out-dir>/places-assets.json)
   --places-out <path>       public places JSON (default src/data/food-places.json)
@@ -95,6 +97,7 @@ const config = {
   maxThumbs: Math.max(1, positive(value('thumbs', '2'), 2)),
   size: Math.max(64, positive(value('size', '256'), 256)),
   maxBytes: Math.max(1, positive(value('max-mb', '9.5'), 9.5)) * 1024 * 1024,
+  maxRows: Math.floor(positive(value('max-rows', '500'), 500)),
   food: path.resolve(ROOT, value('food', 'src/data/food.json')),
   placesAssets: path.resolve(ROOT, value('places-assets', null) || path.join(outDir, 'places-assets.json')),
   placesOut: path.resolve(ROOT, value('places-out', 'src/data/food-places.json')),
@@ -390,7 +393,7 @@ async function main() {
     }
 
     // Build public rows, sorted so no-venue and newer rows are resolved first.
-    const rows = csvRows
+    const allRows = csvRows
       .map((row) => ({
         id: row.id,
         kind: publicKind(row.kind),
@@ -403,9 +406,15 @@ async function main() {
         if (a.kind !== b.kind) return a.kind === 'no-venue' ? -1 : 1;
         return b.date.localeCompare(a.date) || a.id.localeCompare(b.id);
       });
+    const rowsBeforeCap = allRows.length;
+    const rows = config.maxRows > 0 ? allRows.slice(0, config.maxRows) : allRows;
+    const cappedRows = rowsBeforeCap - rows.length;
 
     const withoutAssets = rows.filter((row) => !row.assetIds.length).length;
     log(`Review rows: ${rows.length} (${rows.filter((row) => row.kind === 'no-venue').length} no-venue, ${rows.filter((row) => row.kind === 'no-gps').length} no-GPS); ${withoutAssets} without asset IDs.`);
+    if (cappedRows > 0) {
+      log(`Review card cap: kept ${rows.length} of ${rowsBeforeCap} row(s) (--max-rows ${config.maxRows}); ${cappedRows} row(s) left out of the public feed.`);
+    }
 
     if (config.dryRun) {
       for (const row of rows.slice(0, config.verbose ? rows.length : 5)) {

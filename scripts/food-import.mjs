@@ -45,6 +45,49 @@ const positive = (raw, fallback) => {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 };
 
+// Broad food/cuisine queries. They are run one after another and deduped by
+// Immich asset id before any EXIF fetch, so a photo matched by several queries
+// is only processed once. "food" stays first so the original scan remains part
+// of every run.
+const DEFAULT_QUERIES = [
+  'food',
+  'restaurant',
+  'meal',
+  'dinner',
+  'lunch',
+  'breakfast',
+  'brunch',
+  'coffee',
+  'cafe',
+  'bakery',
+  'dessert',
+  'drink',
+  'cocktail',
+  'menu',
+  'pizza',
+  'sushi',
+  'burger',
+  'noodles',
+  'ramen',
+  'barbecue',
+  'steak',
+  'salad',
+  'sandwich',
+  'pasta',
+  'curry',
+  'dim sum',
+  'dumpling',
+  'pho',
+  'taco',
+  'ice cream',
+  'bubble tea',
+  'beer',
+  'wine',
+  'street food',
+  'seafood',
+  'hot pot',
+];
+
 if (flag('help') || flag('h')) {
   console.log(`Usage: node scripts/food-import.mjs [options]
 
@@ -63,9 +106,20 @@ Environment:
                           when that file exists); assets/rows listed there are excluded
 
 Options:
-  --query <text>          Immich smart-search query (default "food")
-  --limit <n>             max assets to look at (default 1500; smart search mixes in videos)
+  --queries <a,b,c>       comma-separated Immich smart-search queries (default: a broad
+                          food/cuisine list; see docs/FOOD-AND-RESTAURANTS.md)
+  --query <text>          single Immich smart-search query (overrides --queries)
+  --limit <n>             max raw search items per query (default 2000; smart search
+                          mixes in videos, which are skipped after dedupe)
+  --page-size <n>         smart-search page size, 1-1000 (default 1000)
+  --search-cache-ttl <h>  reuse cached smart-search results for this many hours
+                          (default 24; 0 disables fresh cache reuse)
+  --no-search-cache       ignore and do not write .food-import/search-cache.json
+  --max-assets <n>        cap unique image candidates processed per run (default 0 =
+                          unlimited; existing kept assets are always included first)
   --months <n>            override FOOD_MAX_AGE_MONTHS
+  --since <YYYY-MM-DD>    only process photos on/after this date
+  --until <YYYY-MM-DD>    only process photos on/before this date
   --radius <metres>       GPS cluster radius (default 80)
   --nearest-radius <m>    fallback search radius for the nearest named food venue
                           around a GPS cluster Nominatim could not confirm (default 80;
@@ -73,7 +127,15 @@ Options:
   --no-nearest-venue      disable the nearest-venue fallback
   --places-cap <n>        max Google Places network calls per run (default 150; cache
                           hits are free and do not count)
+  --nearest-cap <n>       max OSM nearest-venue cluster lookups per run (default 40;
+                          cache hits are free; 0 = unlimited)
   --no-google-places      ignore GOOGLE_PLACES_API_KEY and use OSM only
+  --review-cap <n>        max review rows kept per run (default 400; 0 = unlimited).
+                          Previously kept review rows are preserved first, then
+                          no-venue rows, then newer no-GPS rows.
+  --recompute-imported    refresh existing imported places' visit months/metadata
+                          from the scan (default: existing rows in --out stay
+                          untouched and only new places are appended)
   --recent <n>            fallback: scan this many recent assets if smart search is
                           unavailable or empty (default 0 = off; can include non-food)
   --timeline <path>       Google Timeline JSON for matching no-GPS photos
@@ -98,18 +160,38 @@ const timelineEnv = process.env.FOOD_TIMELINE_FILE || null;
 const DEFAULT_DISCARD_PATH = '/srv/food-import/discard.json';
 const discardFlag = value('discard', null);
 const discardEnv = process.env.FOOD_DISCARD_FILE || null;
+const queryFlag = value('query', null);
+const queriesFlag = value('queries', null);
+const requestedQueries = queriesFlag
+  ? queriesFlag.split(',').map((entry) => entry.trim()).filter(Boolean)
+  : queryFlag
+    ? [queryFlag]
+    : DEFAULT_QUERIES;
+const dateFlag = (name) => {
+  const raw = value(name, null);
+  return raw && /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw : null;
+};
 
 const config = {
   immichUrl: (process.env.IMMICH_URL || 'http://10.0.30.11:2283').replace(/\/+$/, ''),
   apiKey: process.env.IMMICH_API_KEY || '',
-  query: value('query', 'food'),
-  limit: positive(value('limit', '1500'), 1500),
+  queries: [...new Set(requestedQueries.length ? requestedQueries : DEFAULT_QUERIES)],
+  limit: Math.max(1, Math.floor(positive(value('limit', '2000'), 2000))),
+  pageSize: Math.min(1000, Math.max(1, Math.floor(positive(value('page-size', '1000'), 1000)))),
+  searchCacheTtlMs: positive(value('search-cache-ttl', '24'), 24) * 60 * 60 * 1000,
+  searchCache: !flag('no-search-cache'),
+  maxAssets: Math.floor(positive(value('max-assets', '0'), 0)),
   months: positive(value('months', process.env.FOOD_MAX_AGE_MONTHS || '0'), 0),
+  since: dateFlag('since'),
+  until: dateFlag('until'),
   radius: positive(value('radius', '80'), 80),
   nearestVenueRadius: flag('no-nearest-venue') ? 0 : positive(value('nearest-radius', '80'), 80),
   googlePlacesKey: process.env.GOOGLE_PLACES_API_KEY || '',
   googlePlacesDisabled: flag('no-google-places'),
   placesCap: positive(value('places-cap', '150'), 150),
+  nearestCap: flag('no-nearest-venue') ? 0 : positive(value('nearest-cap', '40'), 40),
+  reviewCap: Math.floor(positive(value('review-cap', '400'), 400)),
+  preserveExisting: !flag('recompute-imported'),
   recent: positive(value('recent', '0'), 0),
   nominatimUrl: (process.env.NOMINATIM_URL || 'https://nominatim.openstreetmap.org').replace(/\/+$/, ''),
   userAgent: process.env.NOMINATIM_USER_AGENT || 'matheesan-food-import/1.0 (+https://matheesan.ca)',
@@ -213,30 +295,140 @@ const pageItems = (response) => {
   return { items, next };
 };
 
-async function smartSearch() {
+const searchCacheFile = path.join(config.outDir, 'search-cache.json');
+let searchCache = { schema: 1, queries: {} };
+let searchCacheDirty = false;
+
+async function loadSearchCache() {
+  if (!config.searchCache) return;
+  const saved = await readJson(searchCacheFile, null);
+  if (!saved || typeof saved !== 'object' || !saved.queries || typeof saved.queries !== 'object') return;
+  searchCache = { schema: 1, queries: saved.queries };
+}
+
+async function saveSearchCache() {
+  if (!config.searchCache || !searchCacheDirty) return;
+  await writeJson(searchCacheFile, {
+    schema: 1,
+    updated: new Date().toISOString().slice(0, 10),
+    queries: searchCache.queries,
+  });
+  searchCacheDirty = false;
+}
+
+const compactSearchItem = (item) => ({
+  id: String(item.id),
+  type: item.type ?? null,
+  fileCreatedAt: item.fileCreatedAt ?? null,
+  localDateTime: item.localDateTime ?? null,
+});
+
+async function smartSearch(query) {
+  const cached = searchCache.queries[query];
+  const cachedFresh =
+    config.searchCache &&
+    config.searchCacheTtlMs > 0 &&
+    cached &&
+    Array.isArray(cached.items) &&
+    Number(cached.limit) >= config.limit &&
+    Date.now() - Number(cached.fetchedAt || 0) < config.searchCacheTtlMs;
+  if (cachedFresh) {
+    return { items: cached.items.slice(0, config.limit), cached: true, staleFallback: false };
+  }
+
   const found = [];
   const seen = new Set();
   let page = 1;
+  try {
+    while (found.length < config.limit) {
+      const response = await api('/api/search/smart', {
+        method: 'POST',
+        body: JSON.stringify({ query, page, size: config.pageSize }),
+      });
+      const { items, next } = pageItems(response);
 
-  while (found.length < config.limit) {
-    const response = await api('/api/search/smart', {
-      method: 'POST',
-      body: JSON.stringify({ query: config.query, page, size: 100 }),
-    });
-    const { items, next } = pageItems(response);
+      for (const item of items) {
+        if (!item?.id || seen.has(item.id)) continue;
+        seen.add(item.id);
+        found.push(compactSearchItem(item));
+        if (found.length >= config.limit) break;
+      }
 
-    for (const item of items) {
-      if (!item?.id || seen.has(item.id)) continue;
-      seen.add(item.id);
-      found.push(item);
-      if (found.length >= config.limit) break;
+      if (!items.length || !next || String(next) === String(page)) break;
+      page = Number(next);
     }
-
-    if (!items.length || !next || String(next) === String(page)) break;
-    page = Number(next);
+  } catch (error) {
+    // If Immich's ML service is briefly down, a stale cached query still lets
+    // the rest of the pipeline run from cached asset details.
+    if (cached && Array.isArray(cached.items) && cached.items.length) {
+      log(`! smart search "${query}" failed (${error.message}); using stale cached results.`);
+      return { items: cached.items.slice(0, config.limit), cached: true, staleFallback: true };
+    }
+    throw error;
   }
 
-  return found;
+  if (config.searchCache) {
+    searchCache.queries[query] = {
+      fetchedAt: Date.now(),
+      limit: config.limit,
+      itemCount: found.length,
+      items: found,
+    };
+    searchCacheDirty = true;
+  }
+  return { items: found, cached: false, staleFallback: false };
+}
+
+async function smartSearchAll() {
+  const candidates = new Map();
+  const stats = {
+    queries: config.queries.length,
+    queriesWithHits: 0,
+    queryCacheHits: 0,
+    failedQueries: [],
+    rawHits: 0,
+    uniqueImages: 0,
+    videos: 0,
+  };
+
+  for (const query of config.queries) {
+    let result;
+    try {
+      result = await smartSearch(query);
+      stats.queriesWithHits += 1;
+      if (result.cached) stats.queryCacheHits += 1;
+    } catch (error) {
+      stats.failedQueries.push(`${query}: ${error.message}`);
+      log(`! smart search "${query}": ${error.message}`);
+      continue;
+    }
+    for (const item of result.items) {
+      stats.rawHits += 1;
+      if (!item?.id) continue;
+      if (item.type === 'VIDEO') {
+        stats.videos += 1;
+        continue;
+      }
+      const existing = candidates.get(item.id);
+      if (existing) {
+        existing.hits += 1;
+        if (!existing.queries.includes(query)) existing.queries.push(query);
+      } else {
+        candidates.set(item.id, {
+          id: item.id,
+          type: item.type ?? null,
+          fileCreatedAt: item.fileCreatedAt ?? null,
+          localDateTime: item.localDateTime ?? null,
+          queries: [query],
+          hits: 1,
+        });
+      }
+    }
+    if (config.verbose) log(`  search "${query}": ${result.items.length} item(s)${result.cached ? ' (cached)' : ''}`);
+  }
+  await saveSearchCache();
+  stats.uniqueImages = candidates.size;
+  return { candidates, stats };
 }
 
 async function recentAssets() {
@@ -246,7 +438,7 @@ async function recentAssets() {
   while (found.length < config.recent) {
     const response = await api('/api/search/metadata', {
       method: 'POST',
-      body: JSON.stringify({ page, size: 100, type: 'IMAGE' }),
+    body: JSON.stringify({ page, size: config.pageSize, type: 'IMAGE' }),
     });
     const { items, next } = pageItems(response);
 
@@ -637,6 +829,10 @@ const venueCacheFile = path.join(config.outDir, 'venue-fallback-cache.json');
 let geocodeCache = {};
 let venueCache = {};
 let geocodeRequests = 0;
+let nearestVenueLookups = 0;
+let nearestVenueCacheHits = 0;
+let nearestVenueCapHit = false;
+let nearestVenueSkippedClusters = 0;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let lastNominatimRequestAt = 0;
@@ -734,7 +930,21 @@ async function nearestFoodVenue(lat, lon, radius) {
   if (!radius || radius <= 0) return null;
   const cacheKey = `${lat.toFixed(5)},${lon.toFixed(5)},${Math.round(radius)}`;
   const cached = venueCache[cacheKey];
-  if (cached) return cached.place ? cached : null;
+  if (cached) {
+    nearestVenueCacheHits += 1;
+    return cached.place ? cached : null;
+  }
+  if (config.nearestCap > 0 && nearestVenueLookups >= config.nearestCap) {
+    nearestVenueSkippedClusters += 1;
+    // Cache the skip too, so daily re-runs do not repeat the same capped lookups.
+    venueCache[cacheKey] = { place: null, capped: true };
+    if (!nearestVenueCapHit) {
+      nearestVenueCapHit = true;
+      log(`! Nearest-venue fallback cap reached (${config.nearestCap}); leaving further unresolved clusters in review.`);
+    }
+    return null;
+  }
+  nearestVenueLookups += 1;
 
   const latDelta = (radius / 111_000) * 1.05;
   const lonDelta = (radius / (111_000 * Math.max(0.1, Math.cos((lat * Math.PI) / 180)))) * 1.05;
@@ -853,10 +1063,16 @@ const placesCache = { schema: 1, details: {}, nearby: {} };
 let placesCacheLoaded = false;
 let placesDirty = false;
 let placesCalls = 0;
+let placesDetailsCalls = 0;
+let placesNearbyCalls = 0;
 let placesCacheHits = 0;
 let placesDisabledReason = null;
 let placesCapHit = false;
 const placesErrors = [];
+// Rough USD proxies for the Places API (New) SKUs used here (2026 list-price
+// order of magnitude; cache hits and failed requests cost nothing).
+const PLACES_DETAILS_COST_USD = 0.017;
+const PLACES_NEARBY_COST_USD = 0.032;
 
 const PLACES_API = 'https://places.googleapis.com/v1';
 const PLACES_DETAILS_FIELDS = 'displayName,formattedAddress,types,location,primaryType';
@@ -1008,6 +1224,7 @@ async function googlePlaceDetails(placeId) {
   if (!canCallPlaces()) return null;
 
   placesCalls += 1;
+  placesDetailsCalls += 1;
   let response;
   try {
     const url = new URL(`${PLACES_API}/places/${encodeURIComponent(placeId)}`);
@@ -1045,6 +1262,7 @@ async function googleNearbyPlaces(lat, lon, radius) {
   if (!canCallPlaces()) return [];
 
   placesCalls += 1;
+  placesNearbyCalls += 1;
   let response;
   try {
     response = await fetch(`${PLACES_API}/places:searchNearby`, {
@@ -1193,11 +1411,28 @@ async function main() {
       'IMMICH_API_KEY is not set. Create a key in Immich -> Account Settings -> API Keys and export it for this run (see docs/FOOD-AND-RESTAURANTS.md).',
     );
   }
+  const startedAt = Date.now();
 
   if (existsSync(assetCacheFile)) assetCache = await readJson(assetCacheFile, {});
   if (existsSync(geocodeCacheFile)) geocodeCache = await readJson(geocodeCacheFile, {});
   if (existsSync(venueCacheFile)) venueCache = await readJson(venueCacheFile, {});
   if (existsSync(placesCacheFile)) await loadPlacesCache();
+  await loadSearchCache();
+
+  const previousFood = await readJson(config.out, { places: [], review: {}, generatedFrom: 'sample' });
+  const previousReviewFile = await readJson(path.join(config.outDir, 'food-review-rows.json'), null);
+  const previousReviewRows =
+    previousReviewFile && Array.isArray(previousReviewFile.rows) ? previousReviewFile.rows.filter(Boolean) : [];
+  const previousPlacesAssetsRaw = await readJson(path.join(config.outDir, 'places-assets.json'), null);
+  const previousPlacesAssets =
+    previousPlacesAssetsRaw &&
+    typeof previousPlacesAssetsRaw === 'object' &&
+    !Array.isArray(previousPlacesAssetsRaw)
+      ? previousPlacesAssetsRaw.places && typeof previousPlacesAssetsRaw.places === 'object'
+        ? previousPlacesAssetsRaw.places
+        : previousPlacesAssetsRaw
+      : {};
+
   if (!config.googlePlacesKey) {
     log('Places: GOOGLE_PLACES_API_KEY not set; using OSM only.');
   } else if (config.googlePlacesDisabled) {
@@ -1241,6 +1476,69 @@ async function main() {
     return discardedAssetIds.has(id) || discardedAssetIds.has(photoKey(id));
   };
 
+  // Backwards-compatible discard semantics: older discard.json files only had
+  // review-row/place ids. Resolve those ids to private asset IDs using the
+  // previous review rows and places-assets map so old discarded photos can never
+  // resurface through a broader scan or recalculated cluster/row id.
+  let derivedDiscardAssetIds = 0;
+  const addDiscardedAsset = (rawId) => {
+    const id = String(rawId ?? '').trim();
+    if (!id || discardedAssetIds.has(id)) return;
+    discardedAssetIds.add(id);
+    derivedDiscardAssetIds += 1;
+  };
+  for (const row of previousReviewRows) {
+    if (!row?.id || !discardedRows.has(String(row.id))) continue;
+    for (const assetId of Array.isArray(row.assetIds) ? row.assetIds : []) addDiscardedAsset(assetId);
+  }
+  for (const [placeId, assetIds] of Object.entries(previousPlacesAssets)) {
+    if (!discardedRows.has(String(placeId))) continue;
+    for (const assetId of Array.isArray(assetIds) ? assetIds : []) addDiscardedAsset(assetId);
+  }
+  if (derivedDiscardAssetIds > 0) {
+    log(
+      `Discard: derived ${compact(derivedDiscardAssetIds)} hidden asset id${derivedDiscardAssetIds === 1 ? '' : 's'} ` +
+        `from discarded review-row/place ids.`,
+    );
+  }
+
+  const previousKeptReviewRows = previousReviewRows.filter(
+    (row) => row?.id && !discardedRows.has(String(row.id)),
+  );
+  const previousKeptReviewIds = new Set(previousKeptReviewRows.map((row) => String(row.id)));
+  const previousPlaces = Array.isArray(previousFood?.places) ? previousFood.places : [];
+  const previousPlacesById = new Map(
+    previousPlaces.filter((place) => place?.id && !discardedRows.has(String(place.id))).map((place) => [String(place.id), place]),
+  );
+  const previousPlacesAssetsByAsset = new Map();
+  for (const [placeId, assetIds] of Object.entries(previousPlacesAssets)) {
+    if (!previousPlacesById.has(String(placeId))) continue;
+    for (const assetId of Array.isArray(assetIds) ? assetIds : []) {
+      const id = String(assetId ?? '').trim();
+      if (!id || isDiscardedAsset(id)) continue;
+      if (!previousPlacesAssetsByAsset.has(id)) previousPlacesAssetsByAsset.set(id, String(placeId));
+    }
+  }
+  const seedAssetIds = new Set();
+  for (const row of previousKeptReviewRows) {
+    for (const assetId of Array.isArray(row.assetIds) ? row.assetIds : []) {
+      const id = String(assetId ?? '').trim();
+      if (id && !isDiscardedAsset(id)) seedAssetIds.add(id);
+    }
+  }
+  for (const [placeId, assetIds] of Object.entries(previousPlacesAssets)) {
+    if (!previousPlacesById.has(String(placeId))) continue;
+    for (const assetId of Array.isArray(assetIds) ? assetIds : []) {
+      const id = String(assetId ?? '').trim();
+      if (id && !isDiscardedAsset(id)) seedAssetIds.add(id);
+    }
+  }
+  log(
+    `Existing state: ${compact(previousPlacesById.size)} kept place row${previousPlacesById.size === 1 ? '' : 's'}, ` +
+      `${compact(previousKeptReviewIds.size)} kept review row${previousKeptReviewIds.size === 1 ? '' : 's'}, ` +
+      `${compact(seedAssetIds.size)} kept asset${seedAssetIds.size === 1 ? '' : 's'} seeded into this scan.`,
+  );
+
   let timeline = null;
   if (config.timeline) {
     if (!existsSync(config.timeline)) {
@@ -1258,34 +1556,97 @@ async function main() {
     log('Timeline: not configured; no-GPS photos will stay in review.');
   }
 
-  log(`Immich smart search "${config.query}" at ${config.immichUrl} …`);
   let source = 'smart';
-  let assets = [];
+  log(
+    `Immich smart search: ${config.queries.length} quer${config.queries.length === 1 ? 'y' : 'ies'} at ${config.immichUrl} ` +
+      `(limit ${compact(config.limit)}/query, page ${compact(config.pageSize)}) …`,
+  );
+  let searchResult = { candidates: new Map(), stats: { queries: config.queries.length, queriesWithHits: 0, queryCacheHits: 0, failedQueries: [], rawHits: 0, uniqueImages: 0, videos: 0 } };
   try {
-    assets = await smartSearch();
+    searchResult = await smartSearchAll();
   } catch (error) {
     log(`! smart search failed: ${error.message}`);
   }
+  let candidates = searchResult.candidates;
+  let searchStats = searchResult.stats;
 
-  if (!assets.length && config.recent > 0) {
+  if (!candidates.size && config.recent > 0) {
     log(`Smart search returned nothing; scanning ${config.recent} recent assets instead (may include non-food) …`);
-    assets = await recentAssets();
+    const recent = await recentAssets();
+    candidates = new Map(recent.map((item) => [item.id, { ...compactSearchItem(item), queries: ['recent'], hits: 1 }]));
+    searchStats = { ...searchStats, rawHits: recent.length, uniqueImages: candidates.size, queriesWithHits: 0 };
     source = 'recent';
   }
 
-  if (!assets.length) {
+  const candidatesBeforeSeed = candidates.size;
+  let seedAssetsAdded = 0;
+  for (const id of seedAssetIds) {
+    const existing = candidates.get(id);
+    if (existing) {
+      existing.existing = true;
+      existing.queries = Array.isArray(existing.queries) ? existing.queries : [];
+    } else {
+      candidates.set(id, {
+        id,
+        type: 'IMAGE',
+        fileCreatedAt: assetCache[id]?.timestamp ?? assetCache[id]?.date ?? null,
+        localDateTime: assetCache[id]?.localDateTime ?? null,
+        queries: [],
+        hits: 0,
+        existing: true,
+      });
+      seedAssetsAdded += 1;
+    }
+  }
+  const newCandidates = [...candidates.values()].filter((candidate) => !assetCache[candidate.id]).length;
+
+  if (!candidates.size) {
     throw new Error(
-      `No assets returned by smart search for "${config.query}". Nothing was written. ` +
+      `No assets returned by smart search for ${config.queries.length} quer${config.queries.length === 1 ? 'y' : 'ies'}. Nothing was written. ` +
         'Check the Immich URL/key and that machine learning is healthy, or run with --recent 100 as a fallback.',
     );
   }
 
-  log(`Found ${compact(assets.length)} candidate photos; reading EXIF …`);
+  let candidateList = [...candidates.values()];
+  const candidateTotal = candidateList.length;
+  let candidatesSkippedByCap = 0;
+  if (config.maxAssets > 0 && candidateList.length > config.maxAssets) {
+    const seeded = candidateList.filter((candidate) => seedAssetIds.has(candidate.id) || candidate.existing);
+    const rest = candidateList
+      .filter((candidate) => !seedAssetIds.has(candidate.id) && !candidate.existing)
+      .sort(
+        (a, b) =>
+          String(b.fileCreatedAt ?? '').localeCompare(String(a.fileCreatedAt ?? '')) ||
+          (b.hits ?? 0) - (a.hits ?? 0) ||
+          String(a.id).localeCompare(String(b.id)),
+      );
+    const room = Math.max(0, config.maxAssets - seeded.length);
+    candidateList = [...seeded, ...rest.slice(0, room)];
+    candidatesSkippedByCap = candidateTotal - candidateList.length;
+    log(
+      `Candidate cap: processing ${compact(candidateList.length)} of ${compact(candidateTotal)} unique candidate(s) ` +
+        `(--max-assets ${config.maxAssets}); ${compact(candidatesSkippedByCap)} skipped.`,
+    );
+  }
+
+  log(
+    `Smart search: ${searchStats.queries} quer${searchStats.queries === 1 ? 'y' : 'ies'}, ` +
+      `${compact(searchStats.rawHits)} raw hit${searchStats.rawHits === 1 ? '' : 's'} → ` +
+      `${compact(searchStats.uniqueImages)} unique image${searchStats.uniqueImages === 1 ? '' : 's'} + ` +
+      `${compact(seedAssetsAdded)} seeded existing = ${compact(candidateTotal)} candidate(s) ` +
+      `(${compact(newCandidates)} not in asset cache; ${compact(searchStats.videos)} video hit${searchStats.videos === 1 ? '' : 's'} skipped; ` +
+      `${compact(searchStats.queryCacheHits)} cached quer${searchStats.queryCacheHits === 1 ? 'y' : 'ies'}` +
+      `${searchStats.failedQueries.length ? `; ${searchStats.failedQueries.length} failed query(s)` : ''}).`,
+  );
+  log(`Reading EXIF for ${compact(candidateList.length)} candidate(s) …`);
 
   const details = [];
   let done = 0;
   let discardedAssets = 0;
-  await mapLimit(assets, 4, async (asset) => {
+  let dateFiltered = 0;
+  let assetFailures = 0;
+  const cutoff = monthCutoff();
+  await mapLimit(candidateList, 8, async (asset) => {
     try {
       if (isDiscardedAsset(asset.id)) {
         discardedAssets += 1;
@@ -1295,14 +1656,25 @@ async function main() {
       if (!detail) return;
       detail.date = isoDate(detail.date);
       if (!detail.date) return;
-      const cutoff = monthCutoff();
-      if (cutoff && monthOf(detail.date) < cutoff) return;
+      if (cutoff && monthOf(detail.date) < cutoff) {
+        dateFiltered += 1;
+        return;
+      }
+      if (config.since && detail.date < config.since) {
+        dateFiltered += 1;
+        return;
+      }
+      if (config.until && detail.date > config.until) {
+        dateFiltered += 1;
+        return;
+      }
       details.push(detail);
     } catch (error) {
+      assetFailures += 1;
       log(`! asset ${asset.id}: ${error.message}`);
     } finally {
       done += 1;
-      if (done % 50 === 0) log(`  … ${done}/${assets.length}`);
+      if (done % 500 === 0) log(`  … ${done}/${candidateList.length}`);
     }
   });
 
@@ -1311,6 +1683,8 @@ async function main() {
   if (discardedAssets) {
     log(`Discard: skipped ${compact(discardedAssets)} asset${discardedAssets === 1 ? '' : 's'} before clustering/review.`);
   }
+  if (dateFiltered) log(`Date filter: skipped ${compact(dateFiltered)} asset${dateFiltered === 1 ? '' : 's'}.`);
+  if (assetFailures) log(`Asset fetch failures: ${compact(assetFailures)}.`);
 
   if (!details.length) {
     throw new Error('None of the returned assets had a usable date. Nothing was written.');
@@ -1572,12 +1946,7 @@ async function main() {
     link: place.website || null,
     source: 'immich',
   }));
-  const placesAssets = {};
-  for (const place of imported.values()) {
-    placesAssets[place.id] = [...new Set(place.assetIds ?? [])];
-  }
-
-  const previous = await readJson(config.out, { places: [], review: {}, generatedFrom: 'sample' });
+  const previous = previousFood;
   const previousImportedAll = (previous.places ?? []).filter((place) => place.status === 'been' && place.source === 'immich');
   // Rows the owner explicitly discarded should not trip the shrink guard.
   const previousImported = previousImportedAll.filter((place) => !discardedRows.has(String(place.id ?? '')));
@@ -1588,6 +1957,7 @@ async function main() {
     );
   }
   if (
+    !config.preserveExisting &&
     previousImported.length > 0 &&
     importedPlaces.length < previousImported.length / 2 &&
     !flag('allow-shrink')
@@ -1598,7 +1968,7 @@ async function main() {
     );
   }
 
-  const manualRows = (previous.places ?? []).filter(
+  const manualRows = previousPlaces.filter(
     (place) => place.source !== 'immich' && !discardedRows.has(String(place.id ?? '')),
   );
   for (const place of manualRows) {
@@ -1608,11 +1978,6 @@ async function main() {
       );
     }
   }
-  const manualSamples = manualRows.filter((place) => place.sample);
-  const manualReal = manualRows.filter((place) => !place.sample);
-
-  // Real imports replace placeholder rows; hand-added/editor rows (want AND been) survive.
-  const keepManual = importedPlaces.length > 0 ? manualReal : [...manualReal, ...manualSamples];
   const publicManual = (place) => ({
     id: place.id ?? '',
     name: place.name,
@@ -1627,25 +1992,6 @@ async function main() {
     source: place.source || 'manual',
     ...(Object.prototype.hasOwnProperty.call(place, 'sample') ? { sample: Boolean(place.sample) } : {}),
   });
-  const merged = [...importedPlaces];
-  const mergedByKey = new Map(importedPlaces.map((place) => [dedupeKey(place.name, place.city), place]));
-  for (const rawPlace of keepManual) {
-    const place = publicManual(rawPlace);
-    const key = dedupeKey(place.name, place.city);
-    const existing = mergedByKey.get(key);
-    if (existing) {
-      // Imported rows keep their updated visit months; fill any public metadata
-      // missing from the import rather than emitting a duplicate.
-      if (!existing.note && place.note) existing.note = place.note;
-      if (!existing.link && place.link) existing.link = place.link;
-      if (!existing.area && place.area) existing.area = place.area;
-      if (!existing.cuisine && place.cuisine) existing.cuisine = place.cuisine;
-      continue;
-    }
-    mergedByKey.set(key, place);
-    merged.push(place);
-  }
-
   const sortPlaces = (a, b) => {
     if (a.status !== b.status) return a.status === 'been' ? -1 : 1;
     if (a.status === 'been') {
@@ -1653,6 +1999,125 @@ async function main() {
     }
     return a.city.localeCompare(b.city) || a.name.localeCompare(b.name);
   };
+
+  const placesAssets = {};
+  const matchedExistingDetail = new Map();
+  let merged = [];
+  let preservedExistingCount = 0;
+  let newPlacesCount = 0;
+
+  if (config.preserveExisting) {
+    const previousByKey = new Map();
+    for (const place of previousPlacesById.values()) previousByKey.set(dedupeKey(place.name, place.city), place);
+
+    const matchedExistingIds = new Set();
+    const newImportedEntries = [];
+    for (const [key, entry] of imported.entries()) {
+      let matchId = null;
+      for (const assetId of entry.assetIds ?? []) {
+        const mapped = previousPlacesAssetsByAsset.get(String(assetId));
+        if (mapped && previousPlacesById.has(mapped)) {
+          matchId = mapped;
+          break;
+        }
+      }
+      if (!matchId) {
+        const byKey = previousByKey.get(key);
+        if (byKey && previousPlacesById.has(String(byKey.id))) matchId = String(byKey.id);
+      }
+      if (!matchId && previousPlacesById.has(String(entry.id))) matchId = String(entry.id);
+      if (matchId) {
+        matchedExistingIds.add(matchId);
+        matchedExistingDetail.set(matchId, entry);
+      } else {
+        newImportedEntries.push(entry);
+      }
+    }
+
+    const newImportedPlaces = newImportedEntries.map((place) => ({
+      id: place.id,
+      name: place.name,
+      city: place.city,
+      area: place.area || null,
+      cuisine: place.cuisine || null,
+      status: 'been',
+      firstVisit: monthOf(place.firstDate),
+      lastVisit: monthOf(place.lastDate),
+      note: null,
+      link: place.website || null,
+      source: 'immich',
+    }));
+    const preservedRows = previousPlaces
+      .filter((place) => {
+        if (discardedRows.has(String(place.id ?? ''))) return false;
+        if (place.source !== 'immich' && place.sample && importedPlaces.length > 0) return false;
+        return true;
+      })
+      .map((place) => ({ ...place }));
+    preservedExistingCount = preservedRows.length;
+    newPlacesCount = newImportedPlaces.length;
+    merged = [...preservedRows, ...newImportedPlaces];
+
+    // Preserve each existing place's asset order (so its existing thumbnails stay
+    // first) and append any newly clustered photos for the same venue.
+    for (const place of preservedRows) {
+      const id = String(place.id ?? '');
+      if (!id) continue;
+      const assets = [];
+      const oldAssets = Array.isArray(previousPlacesAssets[id]) ? previousPlacesAssets[id] : [];
+      for (const rawId of oldAssets) {
+        const assetId = String(rawId ?? '');
+        if (assetId && !isDiscardedAsset(assetId) && !assets.includes(assetId)) assets.push(assetId);
+      }
+      const detail = matchedExistingDetail.get(id);
+      for (const rawId of detail?.assetIds ?? []) {
+        const assetId = String(rawId ?? '');
+        if (assetId && !isDiscardedAsset(assetId) && !assets.includes(assetId)) assets.push(assetId);
+      }
+      if (assets.length) placesAssets[id] = assets;
+    }
+    for (const entry of newImportedEntries) {
+      const assets = [];
+      for (const rawId of entry.assetIds ?? []) {
+        const assetId = String(rawId ?? '');
+        if (assetId && !isDiscardedAsset(assetId) && !assets.includes(assetId)) assets.push(assetId);
+      }
+      if (assets.length) placesAssets[entry.id] = assets;
+    }
+    if (previousImported.length > 0 && importedPlaces.length < previousImported.length / 2) {
+      log(
+        `! Scan confirmed ${importedPlaces.length} of ${previousImported.length} existing imported places; ` +
+          'keeping existing rows untouched as requested.',
+      );
+    }
+  } else {
+    const manualSamples = manualRows.filter((place) => place.sample);
+    const manualReal = manualRows.filter((place) => !place.sample);
+    // Real imports replace placeholder rows; hand-added/editor rows (want AND been) survive.
+    const keepManual = importedPlaces.length > 0 ? manualReal : [...manualReal, ...manualSamples];
+    merged = [...importedPlaces];
+    const mergedByKey = new Map(importedPlaces.map((place) => [dedupeKey(place.name, place.city), place]));
+    for (const rawPlace of keepManual) {
+      const place = publicManual(rawPlace);
+      const key = dedupeKey(place.name, place.city);
+      const existing = mergedByKey.get(key);
+      if (existing) {
+        // Imported rows keep their updated visit months; fill any public metadata
+        // missing from the import rather than emitting a duplicate.
+        if (!existing.note && place.note) existing.note = place.note;
+        if (!existing.link && place.link) existing.link = place.link;
+        if (!existing.area && place.area) existing.area = place.area;
+        if (!existing.cuisine && place.cuisine) existing.cuisine = place.cuisine;
+        continue;
+      }
+      mergedByKey.set(key, place);
+      merged.push(place);
+    }
+    for (const place of imported.values()) {
+      placesAssets[place.id] = [...new Set((place.assetIds ?? []).map(String).filter((id) => !isDiscardedAsset(id)))];
+    }
+    newPlacesCount = importedPlaces.length;
+  }
   merged.sort(sortPlaces);
 
   const noGpsByDate = new Map();
@@ -1702,7 +2167,57 @@ async function main() {
     return { ...row, id };
   });
   const discardedReviewRows = assignedReviewRows.filter((row) => discardedRows.has(row.id));
-  const reviewRows = assignedReviewRows.filter((row) => !discardedRows.has(row.id));
+  const keptReviewRows = assignedReviewRows.filter((row) => !discardedRows.has(row.id));
+
+  // Carry forward previously kept review rows whose id changed (for example if a
+  // Timeline match moved some photos) but whose remaining assets were not placed.
+  const assignedIds = new Set(assignedReviewRows.map((row) => row.id));
+  const placedAssetIds = new Set(Object.values(placesAssets).flat().map(String));
+  let restoredReviewRows = 0;
+  for (const prev of previousKeptReviewRows) {
+    const id = String(prev.id);
+    if (assignedIds.has(id)) continue;
+    const assets = (Array.isArray(prev.assetIds) ? prev.assetIds : [])
+      .map(String)
+      .filter((assetId) => !isDiscardedAsset(assetId));
+    if (!assets.length || assets.some((assetId) => placedAssetIds.has(assetId))) continue;
+    keptReviewRows.push({
+      ...prev,
+      id,
+      assetIds: [...new Set(assets)],
+      photos: Number(prev.photos) || assets.length,
+    });
+    assignedIds.add(id);
+    restoredReviewRows += 1;
+  }
+
+  // Keep the editor feed bounded: previously kept rows always survive, then
+  // unresolved GPS/no-venue rows, then newer no-GPS dates.
+  const reviewBeforeCap = keptReviewRows.length;
+  let reviewRows = keptReviewRows;
+  let reviewCappedRows = 0;
+  let reviewCappedPhotos = 0;
+  if (config.reviewCap > 0 && keptReviewRows.length > config.reviewCap) {
+    const priority = (row) =>
+      previousKeptReviewIds.has(String(row.id))
+        ? 0
+        : row.kind === 'no-venue' || row.kind === 'geocode-failed'
+          ? 1
+          : 2;
+    const ranked = [...keptReviewRows].sort(
+      (a, b) =>
+        priority(a) - priority(b) ||
+        String(b.date ?? '').localeCompare(String(a.date ?? '')) ||
+        (Number(b.photos) || 0) - (Number(a.photos) || 0) ||
+        String(a.id).localeCompare(String(b.id)),
+    );
+    const selected = ranked.slice(0, config.reviewCap);
+    const selectedIds = new Set(selected.map((row) => row.id));
+    reviewRows = keptReviewRows.filter((row) => selectedIds.has(row.id));
+    const capped = keptReviewRows.filter((row) => !selectedIds.has(row.id));
+    reviewCappedRows = capped.length;
+    reviewCappedPhotos = capped.reduce((sum, row) => sum + (Number(row.photos) || 0), 0);
+  }
   const reviewNoGpsPhotos = reviewRows
     .filter((row) => row.kind === 'no-gps')
     .reduce((sum, row) => sum + (Number(row.photos) || 0), 0);
@@ -1723,15 +2238,25 @@ async function main() {
 
   const beliRows = merged.map((place) => {
     const isImported = place.source === 'immich';
-    const detail = imported.get(dedupeKey(place.name, place.city));
+    const preserved = config.preserveExisting && previousPlacesById.has(String(place.id ?? ''));
+    const detail = preserved
+      ? matchedExistingDetail.get(String(place.id ?? '')) ?? imported.get(dedupeKey(place.name, place.city))
+      : imported.get(dedupeKey(place.name, place.city));
+    const useImportDates = isImported && !preserved;
     return {
       name: place.name,
-      address: isImported ? detail?.address ?? '' : place.address ?? [place.area, place.city].filter(Boolean).join(', '),
+      address: isImported
+        ? detail?.address ?? place.address ?? ''
+        : place.address ?? [place.area, place.city].filter(Boolean).join(', '),
       city: place.city,
-      first_visit: isImported ? detail?.firstDate ?? '' : place.firstVisit ?? '',
-      last_visit: isImported ? detail?.lastDate ?? '' : place.lastVisit ?? '',
+      first_visit: useImportDates ? detail?.firstDate ?? '' : place.firstVisit ?? '',
+      last_visit: useImportDates ? detail?.lastDate ?? '' : place.lastVisit ?? '',
       status: place.status,
-      note: place.note ?? (isImported ? `Imported from ${detail?.photos ?? 1} food photo${detail?.photos === 1 ? '' : 's'}; add a note.` : ''),
+      note:
+        place.note ??
+        (useImportDates
+          ? `Imported from ${detail?.photos ?? 1} food photo${detail?.photos === 1 ? '' : 's'}; add a note.`
+          : ''),
     };
   });
 
@@ -1745,28 +2270,61 @@ async function main() {
   const summary = {
     been: merged.filter((place) => place.status === 'been').length,
     want: merged.filter((place) => place.status === 'want').length,
+    preservedExisting: preservedExistingCount,
+    newPlaces: newPlacesCount,
     review: reviewRows.length,
+    reviewBeforeCap,
+    reviewCappedRows,
+    reviewCappedPhotos,
+    restoredReviewRows,
     noGps: reviewNoGpsPhotos,
     noVenue: reviewNoVenuePhotos,
+    queries: config.queries,
+    queryCount: searchStats.queries,
+    searchLimit: config.limit,
+    searchPageSize: config.pageSize,
+    rawSearchHits: searchStats.rawHits,
+    uniqueSearchImages: searchStats.uniqueImages,
+    searchCacheHits: searchStats.queryCacheHits,
+    searchFailedQueries: searchStats.failedQueries.length,
+    candidatesTotal: candidateTotal,
+    candidatesProcessed: candidateList.length,
+    candidatesSkippedByCap,
+    newCandidates,
+    derivedDiscardAssetIds,
     discardedAssets,
+    discardedAssetIdsTotal: discardedAssetIds.size,
     discardedRows: discardedRows.size,
     discardedReviewRows: discardedReviewRows.length,
     discardedClusters,
     discardedClusterPhotos,
+    dateFiltered,
+    assetFailures,
     geocoded,
     failed: geocodeFailures,
     nearestVenueClusters,
     nearestVenuePhotos,
+    nearestVenueLookups,
+    nearestVenueCacheHits,
+    nearestVenueCapHit,
+    nearestVenueSkippedClusters,
     googleDetailsClusters,
     googleDetailsPhotos,
     googleNearbyClusters,
     googleNearbyPhotos,
     placesCalls,
+    placesDetailsCalls,
+    placesNearbyCalls,
+    placesCap: config.placesCap,
     placesCacheHits,
     placesCapHit,
+    placesCostProxyUsd: Number(
+      (placesDetailsCalls * PLACES_DETAILS_COST_USD + placesNearbyCalls * PLACES_NEARBY_COST_USD).toFixed(4),
+    ),
     placesDisabledReason,
     placesErrors: placesErrors.slice(0, 10),
     source,
+    preserveExisting: config.preserveExisting,
     timelineEnabled: Boolean(timeline),
     timelineMatched: timelineMatched.length,
     timelinePhotosInVenue,
@@ -1775,12 +2333,15 @@ async function main() {
     timelineHomeWork: timelineStats['home-work'],
     timelineOutside: timelineStats.outside,
     timelineNoMatch: timelineStats['no-match'],
+    durationMs: Date.now() - startedAt,
   };
 
   if (config.dryRun) {
     log(
       `Dry run: would write ${summary.been} been / ${summary.want} want places, ` +
-        `${summary.noGps} no-GPS photos left in review, ${summary.noVenue} photos without venue.`,
+        `${summary.preservedExisting} existing row(s) preserved + ${summary.newPlaces} new place(s); ` +
+        `${summary.review} review row(s) (${summary.noGps} no-GPS photos, ${summary.noVenue} without venue)` +
+        `${summary.reviewCappedRows ? `, ${summary.reviewCappedRows} row(s)/${summary.reviewCappedPhotos} photo(s) capped` : ''}.`,
     );
     if (summary.timelineEnabled) {
       log(
@@ -1791,8 +2352,10 @@ async function main() {
     }
     if (summary.placesCalls || summary.placesCacheHits) {
       log(
-        `  Google Places (dry run): ${summary.placesCalls} call(s), ${summary.placesCacheHits} cache hit(s), ` +
-          `${summary.googleDetailsClusters} details + ${summary.googleNearbyClusters} nearby cluster(s) resolved.`,
+        `  Google Places (dry run): ${summary.placesCalls} call(s) (${summary.placesDetailsCalls} details, ` +
+          `${summary.placesNearbyCalls} nearby; ~$${summary.placesCostProxyUsd.toFixed(2)} cost proxy, cap ${summary.placesCap}), ` +
+          `${summary.placesCacheHits} cache hit(s), ${summary.googleDetailsClusters} details + ` +
+          `${summary.googleNearbyClusters} nearby cluster(s) resolved.`,
       );
     }
     if (summary.discardedAssets || summary.discardedRows) {
@@ -1803,6 +2366,7 @@ async function main() {
     }
     if (summary.placesDisabledReason) log(`  Places disabled: ${summary.placesDisabledReason}`);
     if (summary.placesErrors.length) log(`  Places errors: ${summary.placesErrors.join('; ')}`);
+    log(`Dry run finished in ${(summary.durationMs / 1000).toFixed(1)}s.`);
     return;
   }
 
@@ -1841,8 +2405,16 @@ async function main() {
 
   log(
     `Wrote ${displayPath(config.out)}: ${summary.been} been, ${summary.want} want, ` +
-      `${summary.review} review row${summary.review === 1 ? '' : 's'} (${summary.noGps} no-GPS photos left in review).`,
+      `${summary.preservedExisting} existing row(s) preserved + ${summary.newPlaces} new, ` +
+      `${summary.review} review row${summary.review === 1 ? '' : 's'} (${summary.noGps} no-GPS photos, ${summary.noVenue} without venue` +
+      `${summary.reviewCappedRows ? `; capped ${summary.reviewCappedRows} row(s)/${summary.reviewCappedPhotos} photos` : ''}).`,
   );
+  if (summary.reviewCappedRows) {
+    log(
+      `  Review cap: kept ${summary.review} of ${summary.reviewBeforeCap} row(s) at --review-cap ${config.reviewCap}; ` +
+        `${summary.reviewCappedRows} older/newer rows (${summary.reviewCappedPhotos} photos) skipped for this batch.`,
+    );
+  }
   if (summary.timelineEnabled) {
     log(
       `  Timeline: ${summary.timelineMatched} no-GPS photos matched; ${summary.timelinePhotosInVenue} joined ` +
@@ -1853,7 +2425,9 @@ async function main() {
   }
   if (summary.googleDetailsClusters > 0 || summary.googleNearbyClusters > 0 || summary.placesCalls > 0 || summary.placesCacheHits > 0) {
     log(
-      `  Google Places: ${summary.placesCalls} call(s) (${summary.placesCacheHits} cache hit${summary.placesCacheHits === 1 ? '' : 's'}); ` +
+      `  Google Places: ${summary.placesCalls} call(s) (${summary.placesDetailsCalls} details, ${summary.placesNearbyCalls} nearby; ` +
+        `~$${summary.placesCostProxyUsd.toFixed(2)} cost proxy, cap ${summary.placesCap}; ` +
+        `${summary.placesCacheHits} cache hit${summary.placesCacheHits === 1 ? '' : 's'}); ` +
         `${summary.googleDetailsClusters} Timeline cluster${summary.googleDetailsClusters === 1 ? '' : 's'} ` +
         `(${summary.googleDetailsPhotos} photo${summary.googleDetailsPhotos === 1 ? '' : 's'}) via Place Details, ` +
         `${summary.googleNearbyClusters} GPS cluster${summary.googleNearbyClusters === 1 ? '' : 's'} ` +
@@ -1863,10 +2437,12 @@ async function main() {
   if (summary.placesCapHit) log(`  Google Places call cap hit at ${config.placesCap}; remaining clusters fell back to OSM/review.`);
   if (summary.placesDisabledReason) log(`  Google Places disabled: ${summary.placesDisabledReason}`);
   if (summary.placesErrors.length) log(`  Google Places errors: ${summary.placesErrors.join('; ')}`);
-  if (summary.nearestVenueClusters > 0) {
+  if (summary.nearestVenueClusters > 0 || summary.nearestVenueCapHit) {
     log(
       `  Nearest-venue fallback resolved ${summary.nearestVenueClusters} cluster${summary.nearestVenueClusters === 1 ? '' : 's'} ` +
-        `(${summary.nearestVenuePhotos} photo${summary.nearestVenuePhotos === 1 ? '' : 's'}).`,
+        `(${summary.nearestVenuePhotos} photo${summary.nearestVenuePhotos === 1 ? '' : 's'}; ` +
+        `${summary.nearestVenueLookups} lookup${summary.nearestVenueLookups === 1 ? '' : 's'}, ` +
+        `${summary.nearestVenueCacheHits} cache hit${summary.nearestVenueCacheHits === 1 ? '' : 's'}${summary.nearestVenueCapHit ? `, ${summary.nearestVenueSkippedClusters} skipped at cap ${config.nearestCap}` : ''}).`,
     );
   }
   if (summary.noVenue) log(`  ${summary.noVenue} photos had no confirmable food venue and went to review.`);
@@ -1880,6 +2456,7 @@ async function main() {
     `Private exports: ${displayPath(config.outDir)}/{beli-import,google-maps-want,food-review}.csv, ` +
       `food-review-rows.json, places-assets.json`,
   );
+  log(`Done in ${(summary.durationMs / 1000).toFixed(1)}s.`);
 }
 
 try {
