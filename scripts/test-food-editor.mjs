@@ -249,14 +249,19 @@ await test('filters and sort apply to both unresolved and classified tabs', asyn
     assert.equal(cards(ed, '#places-list .place-card').length, baseCount);
 
     // Source + status filters on classified; source also on unresolved.
+    const sourceCount = (source) =>
+      data.food.places.filter((place) => (place.source || 'manual') === source).length;
+    const statusCount = (status) => data.food.places.filter((place) => place.status === status).length;
     await ed.setControl('filter-source', 'manual');
-    assert.equal(cards(ed, '#places-list .place-card').length, 0, 'no manual places in base data');
+    assert.equal(cards(ed, '#places-list .place-card').length, sourceCount('manual'), 'manual source filter');
     await ed.setControl('filter-source', 'immich');
-    assert.equal(cards(ed, '#places-list .place-card').length, baseCount);
+    assert.equal(cards(ed, '#places-list .place-card').length, sourceCount('immich'), 'immich source filter');
+    ed.click('#filter-reset');
     await ed.setControl('filter-status', 'want');
-    assert.equal(cards(ed, '#places-list .place-card').length, 0);
+    assert.equal(cards(ed, '#places-list .place-card').length, statusCount('want'), 'want status filter');
     await ed.setControl('filter-status', 'been');
-    assert.equal(cards(ed, '#places-list .place-card').length, baseCount);
+    assert.equal(cards(ed, '#places-list .place-card').length, statusCount('been'), 'been status filter');
+    ed.click('#filter-reset');
     ed.click('#tab-unresolved');
     await ed.setControl('filter-source', 'immich');
     assert.equal(cards(ed, '#review-list .review-card').length, totalUnresolved);
