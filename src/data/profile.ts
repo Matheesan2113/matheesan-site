@@ -297,21 +297,21 @@ export const jobs: Job[] = [
   },
   {
     company: 'Replicant',
-    role: 'Senior Software Engineer',
+    role: 'Senior Software Engineer, Forward Deployed',
     period: 'Oct 2021 — Oct 2026',
     place: 'Remote · Toronto',
     tenure: '5 years · continuous',
     summary:
-      'Forward-deployed AI engineer: enterprise LLM voice agents, model routing, knowledge/RAG layers, evals and agentic tooling — from API review through launch and hypercare.',
+      'Forward deployed engineering for some of Replicant’s highest-profile enterprise clients. Embedded with client teams, took LLM voice agents from API review and an empty repo through launch and hypercare — and built the platform underneath: model routing, RAG, evals, guardrails and agentic tooling.',
     phases: [
-      { period: '2021–22', label: 'voice agents · auth · integrations' },
-      { period: '2023–24', label: 'platform · RAG · evals' },
+      { period: '2021–22', label: 'client voice agents · auth · integrations' },
+      { period: '2023–24', label: 'platform · RAG · evals · guardrails' },
       { period: '2025–26', label: 'agentic workbench · AI tooling' },
     ],
     highlights: [
       'Designed and built the org-wide agentic workbench solo: one engine connecting multiple data silos and workstreams through plugins and MCPs, with DeepSeek/Claude-powered overnight planning, scoping, building and JIRA organization behind gates.',
-      'Took enterprise LLM voice agents from an empty repo to production: state machines, tool calls, auth, fallbacks and hypercare.',
-      'Built the platform layer around them: provider routing and fallbacks, knowledge bases and RAG, eval harnesses, guardrails and observability.',
+      'Took LLM voice agents from API review and an empty repo to live production with client teams: state machines, tool calls, auth, fallbacks and hypercare.',
+      'Built the platform underneath: model routing and fallbacks, knowledge bases and RAG, eval harnesses, guardrails and observability.',
       'Worked across frontier and open-weight providers; treated model and prompt upgrades as releases with regression evals.',
       'Caught launch-blocking auth, wrong-record and first-time-user defects before they reached callers; turned them into acceptance tests and release gates.',
       'Built agentic tooling — AI coding skills, MCP servers, code-enforced reviewer gates — and drove Copilot, Cursor and Claude Code adoption across engineering.',

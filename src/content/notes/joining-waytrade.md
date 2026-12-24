@@ -12,7 +12,7 @@ It comes after five years at **Replicant**, from October 2021 to October 2026.
 
 ## Five years at Replicant
 
-I spent those years as a forward-deployed AI engineer, and the work moved in phases. First, voice agents, auth and integrations: taking enterprise LLM voice agents from an empty repo to production, with state machines, tool calls, fallbacks and hypercare. Then the platform underneath them: provider routing, knowledge bases and RAG, eval harnesses, guardrails and observability. Last, the agentic workbench and the AI tooling around engineering.
+I spent those years in forward deployed engineering for some of Replicant’s highest-profile enterprise clients, and the work moved in phases. Embedded with client teams, I took LLM voice agents from API review and an empty repo through launch and hypercare — auth, state machines, tool calls and fallbacks. Then the platform underneath them: model routing, knowledge bases and RAG, eval harnesses, guardrails and observability. Last, the agentic workbench and the AI tooling around engineering.
 
 The lesson I keep from that stretch is the one most of these notes are about. The interesting part of an AI system is not the demo. It is the gap between *the tests are green* and *it works on a real call*. Model and prompt upgrades are releases. A suite that collected nothing has not passed. A launch-blocking defect caught early should become an acceptance test and a release gate.
 

@@ -50,7 +50,7 @@ export const chapters: StoryChapter[] = [
     deeper: {
       label: 'before WayTrade',
       body: [
-        'Five years at Replicant, building enterprise voice agents and the platform underneath them: provider routing, retrieval, evals, guardrails. The work I care about is not replacing judgment. It is making judgment legible, testable and safe enough to automate.',
+        'Five years at Replicant in forward deployed engineering for some of its highest-profile enterprise clients — embedded with client teams, taking LLM voice agents from API review and an empty repo through launch and hypercare, and building the platform underneath: model routing, RAG, evals, guardrails and agentic tooling. The work I care about is not replacing judgment. It is making judgment legible, testable and safe enough to automate.',
         'My favourite project is the one where the prototype lost. A cheaper platform missed its latency target, and saying so was the answer the team actually needed.',
       ],
     },

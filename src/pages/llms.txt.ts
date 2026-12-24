@@ -12,8 +12,10 @@ export const GET: APIRoute = ({ site: astroSite }) => {
 
 > Matheesan Manokaran is a Tamil-Canadian senior software engineer, DJ and gamer based in Pickering,
 > Ontario, Canada. He builds the AI-powered marketplace for biofuels, feedstocks and critical
-> materials at WayTrade, and previously spent five years at Replicant building production LLM voice
-> agents, model routing, retrieval, evals and agentic developer tooling.
+> materials at WayTrade. Previously, he spent five years at Replicant in forward deployed engineering
+> for some of its highest-profile enterprise clients — embedded with client teams, taking LLM voice
+> agents from API review and an empty repo through launch and hypercare, and building the platform
+> underneath: model routing, RAG, evals, guardrails and agentic tooling.
 
 ## Canonical
 
@@ -29,14 +31,14 @@ export const GET: APIRoute = ({ site: astroSite }) => {
 - Also known as: Matheesan, Matheesan M, Matheesan2113
 - Location: Pickering, Ontario, Canada
 - Current role: ${current.role} at ${current.company}
-- Focus: marketplace platforms, LLM agents, retrieval, evals, AI developer tooling
+- Focus: marketplace platforms, forward deployed engineering, LLM agents, retrieval, evals, AI developer tooling
 - Music: basshall, dancehall, South Indian film and indie, R&B
 - Games: Elden Ring, Black Myth: Wukong, Mario Kart, Valorant, Overwatch
 
 ## Work
 
 - Current: ${current.summary}
-- Previous: Replicant (2021–2026), CGI (2019–2021), Avaya (2018)
+- Previous: ${jobs[1].role} at Replicant (2021–2026), CGI (2019–2021), Avaya (2018)
 - Education: BEng Computer Engineering, Toronto Metropolitan University (formerly Ryerson), 2014–2019
 
 ## Selected case files

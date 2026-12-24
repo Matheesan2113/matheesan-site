@@ -72,7 +72,7 @@ the story, not the page that renders it.
 | Pronouns | TODO | |
 | Location | Pickering, Ontario | Born in Toronto; Scarborough → Markham → Pickering |
 | Current role | Senior Software Engineer at WayTrade | Since November 2026 |
-| Previous role | Senior Software Engineer at Replicant | October 2021 – October 2026 |
+| Previous role | Senior Software Engineer, Forward Deployed at Replicant | October 2021 – October 2026 |
 | Languages | Tamil, English, French (school) | |
 | Public contact | The `/contact/` form only | No public email address on the site |
 
@@ -135,8 +135,10 @@ building the marketplace layer for biofuels, feedstocks and critical materials: 
 logistics, inventory, documents and finance in one system. A late railcar shows up in inventory,
 production, cash and compliance at the same moment.
 
-**Before that:** Replicant (October 2021 – October 2026) — forward-deployed AI engineer: enterprise
-LLM voice agents, provider routing, knowledge/RAG, evals, guardrails and the agentic workbench. CGI
+**Before that:** Replicant (October 2021 – October 2026) — forward deployed engineering for some of
+Replicant's highest-profile enterprise clients: embedded with client teams, taking LLM voice agents
+from API review and an empty repo through launch and hypercare, and building the platform underneath
+— model routing, RAG, evals, guardrails and agentic tooling. CGI
 (2019–2021) — enterprise AI/ML and MLOps before LLMs. Avaya (2018) — real-time comms intern. BEng,
 Computer Engineering, Ryerson University → TMU (2014–2019).
 
