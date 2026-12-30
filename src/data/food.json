@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-29",
+  "updated": "2026-12-30",
   "generatedFrom": "immich",
   "places": [
     {
@@ -16,6 +16,19 @@
       "link": null,
       "source": "immich",
       "sample": false
+    },
+    {
+      "id": "sky-doughm-toronto",
+      "name": "Sky Doughm",
+      "city": "Toronto",
+      "area": "Wellington Place",
+      "cuisine": null,
+      "status": "been",
+      "firstVisit": "2026-12",
+      "lastVisit": "2026-12",
+      "note": null,
+      "link": null,
+      "source": "immich"
     },
     {
       "id": "halal-taco-toronto",
