@@ -20,7 +20,7 @@
     "test:pipeline": "node scripts/test-food-pipeline.mjs"
   },
   "dependencies": {
-    "astro": "^6.0.8"
+    "astro": "^7.4.7"
   },
   "devDependencies": {
     "gh-pages": "^6.3.0",
