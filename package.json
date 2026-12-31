@@ -24,6 +24,6 @@
   },
   "devDependencies": {
     "gh-pages": "^6.3.0",
-    "jsdom": "^26.1.0"
+    "jsdom": "^31.3.0"
   }
 }
